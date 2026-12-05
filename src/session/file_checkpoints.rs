@@ -665,7 +665,7 @@ impl FileCheckpoints {
         state.data.workspace = std::mem::take(&mut state.data.workspace)
             .into_iter()
             .filter_map(|(turn, snapshot)| {
-                (turn >= removed).then_some((turn - removed + 1, snapshot))
+                (turn >= removed).then(|| (turn - removed + 1, snapshot))
             })
             .collect();
         reclaim_retired(&mut state);
@@ -2776,6 +2776,23 @@ mod retired_checkpoint_reason_tests {
         );
         store.uncompact_prefix(10);
         assert_eq!(kept.turn(), 12);
+    }
+
+    /// A workspace snapshot taken in a summarized turn is dropped, not shifted:
+    /// computing its new index underflowed (mini-agent-mcdkc).
+    #[test]
+    fn compaction_drops_workspace_snapshots_older_than_the_kept_rows() {
+        let store = FileCheckpoints::default();
+        let snapshot = || WorkspaceRef {
+            manifest: None,
+            refused: None,
+        };
+        for turn in [1, 5, 8] {
+            store.edit().data.workspace.insert(turn, snapshot());
+        }
+        store.compact_prefix(5);
+        let turns: Vec<usize> = store.edit().data.workspace.keys().copied().collect();
+        assert_eq!(turns, [1, 4], "rows 5 and 8 follow the summary row");
     }
 }
 
