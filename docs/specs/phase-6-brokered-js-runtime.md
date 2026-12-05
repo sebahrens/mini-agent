@@ -627,6 +627,13 @@ previous-record hash. It contains no source, prompt, argument or file content, r
 environment value, credential, secret, raw filesystem path, URL user information, URL path/query,
 or command argument.
 
+Writer-slot claiming tolerates concurrent first use: when several sessions create the same new
+slot's `writer.lock` at once, the create loser accepts the winner's file only after the unchanged
+no-follow, owner and mode validation, so a planted link or foreign-owned file is still rejected.
+`PathUnavailable` is treated as transient: the open tries the next few slots, and the process-wide
+cell retries it with the same spacing and bound as `WriterLocked` instead of caching it. Durability
+and corruption failures stay final. Logs carry the `ErrorKind` but never a path.
+
 The broker owns one closed ordering for every typed operation:
 
 1. validate the worker request and parent invocation/grant identity;

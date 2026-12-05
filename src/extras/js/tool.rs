@@ -1018,10 +1018,10 @@ async fn flush_pending_audit(audit: SharedEffectAudit) -> Result<(), ToolError> 
 fn audit_unavailable_message(error: AuditError) -> &'static str {
     match error {
         AuditError::WriterLocked => {
-            "JS effect audit unavailable: every audit slot is held by other mini-agent sessions; close one and retry later, or use read, grep or shell"
+            "JS effect audit unavailable: every audit slot is busy (held by other running mini-agent sessions); close one and retry later, or use read, grep or shell"
         }
         AuditError::PathUnavailable => {
-            "JS effect audit unavailable: audit storage is not accessible (check permissions of the mini-agent state directory)"
+            "JS effect audit unavailable: audit storage could not be opened (another mini-agent may be starting; retry, or check permissions of the mini-agent state directory)"
         }
         AuditError::SyncFailed => {
             "JS effect audit unavailable: durable write failed (check free disk space in the mini-agent state directory)"
@@ -1079,12 +1079,13 @@ impl SharedAuditCell {
             .unwrap_or_else(|poison| poison.into_inner());
         match &state.result {
             Some(Ok(audit)) => return Ok(audit.clone()),
-            Some(Err(AuditError::WriterLocked)) => {
+            Some(Err(transient @ (AuditError::WriterLocked | AuditError::PathUnavailable))) => {
+                let transient = *transient;
                 let spaced = state.last_attempt.is_none_or(|last| {
                     now.saturating_duration_since(last) >= AUDIT_OPEN_RETRY_SPACING
                 });
                 if state.transient_failures >= AUDIT_OPEN_MAX_RETRIES || !spaced {
-                    return Err(AuditError::WriterLocked);
+                    return Err(transient);
                 }
             }
             Some(Err(error)) => return Err(*error),
@@ -1092,7 +1093,10 @@ impl SharedAuditCell {
         }
         state.last_attempt = Some(now);
         let result = open();
-        if matches!(result, Err(AuditError::WriterLocked)) {
+        if matches!(
+            result,
+            Err(AuditError::WriterLocked | AuditError::PathUnavailable)
+        ) {
             state.transient_failures = state.transient_failures.saturating_add(1);
         }
         state.result = Some(result.clone());
@@ -1140,14 +1144,27 @@ fn shared_effect_audit() -> Result<SharedEffectAudit, AuditError> {
 /// state directory. A process therefore claims the first slot whose writer lock is free, so
 /// parallel agents (other panes, headless goals) never lose the `js` tool to each other. Any
 /// failure other than a held lock is final: it is logged and returned, not retried.
+/// Slots skipped for `PathUnavailable` before the open reports it (retried by `SharedAuditCell`).
+const AUDIT_SLOT_PATH_FAILURE_LIMIT: u32 = 4;
+
 fn open_first_free_audit_slot(
     paths: &crate::paths::AppPaths,
 ) -> Result<SharedEffectAudit, AuditError> {
+    let mut path_failures = 0u32;
     for slot in 0..MAX_AUDIT_SLOTS {
         let owner = paths.effect_audit_slot(slot);
         match EffectAudit::open(owner.clone()) {
             Ok(audit) => return Ok(Arc::new(std::sync::Mutex::new(audit))),
             Err(AuditError::WriterLocked) => continue,
+            Err(AuditError::PathUnavailable) => {
+                // A first-use create race with another session can fail one slot; try the next
+                // few before giving up. The caller retries a remaining PathUnavailable later.
+                path_failures += 1;
+                tracing::warn!(slot, "JS effect audit slot storage was unavailable");
+                if path_failures >= AUDIT_SLOT_PATH_FAILURE_LIMIT {
+                    return Err(AuditError::PathUnavailable);
+                }
+            }
             Err(error) if audit_error_is_slot_data(error) => {
                 // One corrupt or unprunable slot must not take the js tool away for every later
                 // process that lands on it (mini-agent-nvnkx.118): keep it for inspection under
@@ -5295,6 +5312,36 @@ mod audit_slots {
     /// mini-agent-nvnkx.118: a slot whose stored data is corrupt is moved aside (kept for
     /// inspection) and the next free slot is used, instead of failing the js tool for good.
     #[test]
+    fn open_first_free_audit_slot_survives_parallel_first_use() {
+        let root = std::env::temp_dir().join(format!(
+            "mini-agent-audit-parallel-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = paths(&root);
+        let barrier = std::sync::Barrier::new(12);
+        let audits: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        open_first_free_audit_slot(&paths)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for audit in &audits {
+            assert!(
+                audit.is_ok(),
+                "parallel first use failed: {:?}",
+                audit.as_ref().err()
+            );
+        }
+        drop(audits);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_corrupt_audit_slot_is_quarantined_and_the_next_slot_is_used() {
         let root = std::env::temp_dir().join(format!(
             "mini-agent-audit-quarantine-{}",
@@ -5920,11 +5967,41 @@ mod error_ergonomics_tests {
 
         let permanent = SharedAuditCell::default();
         assert!(matches!(
-            permanent.get_or_open(start, || Err(AuditError::PathUnavailable)),
-            Err(AuditError::PathUnavailable)
+            permanent.get_or_open(start, || Err(AuditError::SyncFailed)),
+            Err(AuditError::SyncFailed)
         ));
         let again = permanent.get_or_open(later + Duration::from_secs(60), || panic!("reopened"));
-        assert!(matches!(again, Err(AuditError::PathUnavailable)));
+        assert!(matches!(again, Err(AuditError::SyncFailed)));
+    }
+
+    #[test]
+    fn shared_audit_cell_retries_path_unavailable_after_spacing() {
+        let good = shared_effect_audit().expect("test effect audit");
+        let cell = SharedAuditCell::default();
+        let start = Instant::now();
+        assert!(matches!(
+            cell.get_or_open(start, || Err(AuditError::PathUnavailable)),
+            Err(AuditError::PathUnavailable)
+        ));
+        assert!(matches!(
+            cell.get_or_open(start + Duration::from_millis(10), || panic!("too soon")),
+            Err(AuditError::PathUnavailable)
+        ));
+        assert!(
+            cell.get_or_open(start + AUDIT_OPEN_RETRY_SPACING, || Ok(good.clone()))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn audit_messages_name_busy_slots_and_a_possible_startup_race() {
+        let busy = audit_unavailable_message(AuditError::WriterLocked);
+        assert!(busy.contains("slot is busy"), "{busy}");
+        let path = audit_unavailable_message(AuditError::PathUnavailable);
+        assert!(
+            path.contains("another mini-agent may be starting"),
+            "{path}"
+        );
     }
 
     #[test]

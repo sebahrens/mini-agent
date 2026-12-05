@@ -1227,9 +1227,9 @@ fn report_open_io_stage(stage: &'static str, error: &std::io::Error) {
     #[cfg(test)]
     eprintln!("EFFECT_AUDIT_OPEN_IO_FAILED={stage}:errno_{errno}");
     if error.kind() == std::io::ErrorKind::WouldBlock {
-        tracing::debug!(stage, errno, "JS effect audit open I/O stage failed");
+        tracing::debug!(stage, errno, kind = ?error.kind(), "JS effect audit open I/O stage failed");
     } else {
-        tracing::warn!(stage, errno, "JS effect audit open I/O stage failed");
+        tracing::warn!(stage, errno, kind = ?error.kind(), "JS effect audit open I/O stage failed");
     }
 }
 
@@ -1735,12 +1735,21 @@ fn prepare_owner_directory(
     sync_directory(&owner.state_root(), failure)
 }
 
+/// True when a failed first-use create only lost a race to another session that created the same
+/// file. The loser may see `AlreadyExists` or the filesystem layer's path-changed error; in both
+/// cases the file now exists and the no-follow owner/mode validation in the caller still runs, so a
+/// planted link or foreign-owned file is rejected there.
+fn create_race_lost(error: &std::io::Error, path: &Path) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || (crate::fs::is_path_changed_error(error) && std::fs::symlink_metadata(path).is_ok())
+}
+
 fn open_private_rw(path: &Path, create: bool, create_new: bool) -> std::io::Result<File> {
     if create
         && !create_new
         && std::fs::symlink_metadata(path).is_err()
         && let Err(error) = crate::fs::private_atomic_create_sync(path, b"")
-        && error.kind() != std::io::ErrorKind::AlreadyExists
+        && !create_race_lost(&error, path)
     {
         report_open_io_stage("rw_atomic_create", &error);
         return Err(error);
@@ -1982,6 +1991,34 @@ fn valid_hash(value: &str) -> bool {
 mod tests {
     use super::hmac_sha256;
     use crate::hex::encode_lower;
+
+    #[test]
+    fn concurrent_first_open_of_same_file_never_fails_the_create_race() {
+        for round in 0..50 {
+            let dir = std::env::temp_dir().join(format!(
+                "mini-agent-audit-race-{round}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            crate::fs::ensure_private_directory(&dir).expect("private dir");
+            let path = dir.join("writer.lock");
+            let barrier = std::sync::Barrier::new(16);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            super::open_private_rw(&path, true, false).map(drop)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for result in results {
+                assert!(result.is_ok(), "create race surfaced: {result:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn js_effect_audit_storage_hmac_sha256_matches_rfc_4231() {
