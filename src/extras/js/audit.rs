@@ -1560,6 +1560,13 @@ fn segment_indices(owner: &EffectAuditPathOwner) -> Result<Vec<u64>, AuditError>
         if matches!(name, "writer.lock" | "target-hmac-v1.key") {
             continue;
         }
+        // Another session creating `writer.lock` (or any file here) publishes it through a
+        // transient `.zswrite.<id>.tmp` sibling. It carries no audit data and vanishes on its
+        // own; treating it as corruption made the loser of a first-use race quarantine a slot
+        // that a concurrent opener was still creating.
+        if is_atomic_write_temp(name) {
+            continue;
+        }
         let Some(index) = name
             .strip_prefix("segment-")
             .and_then(|value| value.strip_suffix(".audit"))
@@ -1581,6 +1588,13 @@ fn segment_indices(owner: &EffectAuditPathOwner) -> Result<Vec<u64>, AuditError>
     }
     indices.sort_unstable();
     Ok(indices)
+}
+
+/// The transient name `crate::fs` gives a file while it is being published atomically.
+fn is_atomic_write_temp(name: &str) -> bool {
+    name.strip_prefix(".zswrite.")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Position in `indices` of the newest checkpoint segment, or 0 when the chain has none. Only the
@@ -1991,6 +2005,19 @@ fn valid_hash(value: &str) -> bool {
 mod tests {
     use super::hmac_sha256;
     use crate::hex::encode_lower;
+
+    #[test]
+    fn atomic_write_temp_names_are_ignored_but_other_names_are_not() {
+        assert!(super::is_atomic_write_temp(
+            ".zswrite.0123456789abcdef0123456789abcdef.tmp"
+        ));
+        assert!(!super::is_atomic_write_temp(".zswrite..tmp"));
+        assert!(!super::is_atomic_write_temp(".zswrite.xyz.tmp"));
+        assert!(!super::is_atomic_write_temp("zswrite.abc.tmp"));
+        assert!(!super::is_atomic_write_temp(
+            "segment-00000000000000000000.audit"
+        ));
+    }
 
     #[test]
     fn concurrent_first_open_of_same_file_never_fails_the_create_race() {
