@@ -1128,10 +1128,9 @@ impl Drop for StreamGuard {
         if self.opened.load(std::sync::atomic::Ordering::Acquire)
             && !self.finished.load(std::sync::atomic::Ordering::Acquire)
             && let Some(run) = &self.run
+            && !self.settle_estimate(run)
         {
-            if !self.settle_estimate(run) {
-                run.account.tracking_failed();
-            }
+            run.account.tracking_failed();
         }
     }
 }

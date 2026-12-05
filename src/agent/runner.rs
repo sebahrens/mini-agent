@@ -228,7 +228,7 @@ impl<M: CompletionModel> AgentHook<M> for ToolResultSpillHook {
         let self_bounded = crate::session::tool_result_is_self_bounded(tool_name);
         let limits = self.limits;
         let backstop = crate::agent::tools::limits::current();
-        let mut threshold = if self_bounded {
+        let threshold = if self_bounded {
             backstop.max_result_chars
         } else {
             limits.threshold
@@ -4269,7 +4269,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "multimodal"))]
 pub fn convert_history(session: &Session) -> Vec<Message> {
     convert_history_shared_with_tool_result_retention(
         session,

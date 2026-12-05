@@ -302,10 +302,10 @@ pub(crate) fn sync_embedded_to(embedded: &Dir, dest: &Path) -> anyhow::Result<Sy
     }
     report.refreshed.sort();
     report.kept_edited.sort();
-    if previous.as_ref() != Some(&(version.to_string(), files.clone())) {
-        if let Err(error) = write_bundled_manifest(dest, version, &files) {
-            tracing::warn!(%error, "could not record bundled install manifest");
-        }
+    if previous.as_ref() != Some(&(version.to_string(), files.clone()))
+        && let Err(error) = write_bundled_manifest(dest, version, &files)
+    {
+        tracing::warn!(%error, "could not record bundled install manifest");
     }
     Ok(report)
 }

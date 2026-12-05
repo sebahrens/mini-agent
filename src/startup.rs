@@ -725,7 +725,7 @@ fn apply_startup_prompt_model(
     *model = qmc.model.clone();
     session.model = qmc.model.clone();
     session.provider = qmc.provider.clone();
-    let prices = crate::ui::slash::quick_model_prices(cfg, &qmc, None);
+    let prices = crate::ui::slash::quick_model_prices(cfg, qmc, None);
     let input_price = prices.map(|prices| prices.0).unwrap_or(0.0);
     session.set_input_output_prices(prices);
     session.set_cache_prices(crate::pricing::cache_prices_for_model(

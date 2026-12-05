@@ -4203,7 +4203,7 @@ fn grep_stream_large_file(
     let mut line_number = 0_u64;
     let mut non_utf8 = false;
     loop {
-        if line_number % 4096 == 0 {
+        if line_number.is_multiple_of(4096) {
             control.checkpoint().map_err(discovery_control_error)?;
         }
         match crate::agent::tools::grep::read_capped_line(

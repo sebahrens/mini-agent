@@ -255,11 +255,9 @@ fn lexical_parent_resolution(root: &Path, relative: &Path) -> ParentResolution {
     for part in relative.components() {
         match part {
             Component::Normal(name) => inside.push(name),
-            Component::ParentDir => {
-                if inside.pop().is_none() {
-                    escaped = true;
-                    break;
-                }
+            Component::ParentDir if inside.pop().is_none() => {
+                escaped = true;
+                break;
             }
             _ => {}
         }
