@@ -109,7 +109,7 @@ build does not know parks it.
 | `/provider` | Show the current provider and usage; press `Tab` to list providers. |
 | `/provider <name>` | Switch to a different provider. |
 | `/model` | Show the current model. From the command picker, Enter on `/model` opens the model picker: Tab switches between quick aliases and the provider's models, and the current model is marked `(current)`. |
-| `/model <alias\|id>` | Switch model: a `[quick_models]` alias first (which may also switch provider and pricing), otherwise a raw model id on the current provider. Raw ids resolve pricing from the live listing, baked catalog, then a matching quick model, as at startup. Unknown prices reset both rates to zero and show a yellow note explaining that costs are not tracked. |
+| `/model <alias\|id>` | Switch model: a `[quick_models]` alias first (which may also switch provider and pricing), otherwise a raw model id on the current provider. Raw ids resolve pricing from the live listing, baked catalog, then a matching quick model, as at startup. Unknown prices reset both rates to zero and show a yellow note explaining that costs are not tracked. Switching to a catalog text-only model shows a notice when the conversation holds images: requests carry a text placeholder instead of each image (the saved session keeps them). |
 | `/models` | List quick models and the provider's available models. |
 | `/models refresh` | Re-fetch the provider's model list (also retries a listing that failed recently). |
 | `/models catalog-refresh` | Fetch the latest model catalog (context windows, output limits, prices, long-context tiers) from models.dev into the user cache; it overlays the embedded snapshot from the next start. `/models` shows which catalog is in use and its age. |

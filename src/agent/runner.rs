@@ -5718,6 +5718,10 @@ where
                         crate::spend::run::Run::current()
                             .as_ref()
                             .map(|run| run.provider_name()),
+                        crate::spend::run::Run::current()
+                            .as_ref()
+                            .and_then(|run| run.credential_env().map(str::to_owned))
+                            .as_deref(),
                     );
                     let _ = event_tx
                         .send(AgentEvent::error_with(
@@ -6315,6 +6319,10 @@ where
                                     crate::spend::run::Run::current()
                                         .as_ref()
                                         .map(|run| run.provider_name()),
+                                    crate::spend::run::Run::current()
+                                        .as_ref()
+                                        .and_then(|run| run.credential_env().map(str::to_owned))
+                                        .as_deref(),
                                 );
                                 let _ = event_tx
                                     .send(AgentEvent::error_with(

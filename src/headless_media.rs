@@ -343,10 +343,24 @@ mod tests {
         use base64::Engine as _;
 
         fn png() -> Vec<u8> {
-            // The signature is all `image_from_bytes` and `load_attachment` inspect.
-            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-            bytes.extend_from_slice(&[0; 32]);
-            bytes
+            // Attachments are fully decoded, so the payload must be a real PNG.
+            crate::agent::tools::image_fit::tests::noisy_png(4, 4)
+        }
+
+        /// mini-agent-b32ii: a truncated PNG fails locally, before any request.
+        #[test]
+        fn truncated_png_is_rejected_before_any_request() {
+            let full = crate::agent::tools::image_fit::tests::noisy_png(64, 64);
+            let truncated = &full[..full.len() / 3];
+            let error = resolve_images(
+                Path::new("."),
+                vec![ImageSource::Base64 {
+                    media_type: Some("image/png".into()),
+                    data: b64(truncated),
+                }],
+            )
+            .unwrap_err();
+            assert!(error.contains("could not be decoded"), "{error}");
         }
 
         fn b64(bytes: &[u8]) -> String {

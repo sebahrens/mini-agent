@@ -28,7 +28,10 @@ Use a vision-capable model and one of these entrypoints:
   They share the existing limits: 2 MiB per image, 4 MiB total and eight images.
   A file or clipboard image over 2 MiB (clipboard PNGs up to 24 MiB) is
   downscaled and re-encoded to fit when it is staged, and `/add` reports the new
-  size; the 4 MiB total and eight-image limits still apply.
+  size; the 4 MiB total and eight-image limits still apply. An image whose long
+  edge exceeds 2000 pixels is downscaled even when it is under 2 MiB, and every
+  attachment (`-i`, `/add`, paste, ACP) is fully decoded once: a truncated or
+  corrupt image fails locally ("could not be decoded") before any request.
   An oversized or invalid submission retains the staged image and text draft.
 - Paste a clipboard image into an idle TUI prompt. Clipboard capture remains an
   explicit operator action; it does not run a model request until submission.
@@ -55,6 +58,12 @@ another document by its text, and audio at a flat 2,048 tokens. A payload that
 cannot fit even after compaction is rejected locally; otherwise the estimate feeds
 the compaction decision. Provider-reported usage replaces it once a response
 arrives.
+
+When the session model is switched to an exact catalogue text-only model, every
+image already in the conversation (attached, read or tool-result) is replaced in
+each request by the text `[image omitted: the current model has no image input;
+...]`; `/model` shows a notice with the count. The saved session keeps the
+pixels, so switching back to a vision model restores them.
 
 The actual captured model/transport decides admission. An exact model declared
 text-only in the embedded catalogue returns `model has no vision`. Unknown

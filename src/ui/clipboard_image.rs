@@ -54,15 +54,12 @@ pub(super) fn decode_png(data: Vec<u8>) -> io::Result<ClipboardImage> {
     {
         return Err(invalid());
     }
-    if data.len() > MAX_USER_IMAGE_BYTES {
-        // A Retina screenshot routinely exceeds the per-image limit; shrink
-        // it rather than refusing the paste.
-        let fitted = crate::agent::tools::image_fit::fit(
-            &data,
-            MAX_USER_IMAGE_BYTES,
-            crate::agent::tools::read_image::MAX_IMAGE_SIDE,
-        )
-        .map_err(|_| invalid())?;
+    // Decode once: a truncated paste fails here, and a Retina screenshot
+    // (too many bytes or pixels) is shrunk rather than refused.
+    if let Some(fitted) =
+        crate::agent::tools::image_fit::fit_attachment(&data, MAX_USER_IMAGE_BYTES)
+            .map_err(|_| invalid())?
+    {
         return Ok(ClipboardImage {
             info: ClipboardImageInfo {
                 width: fitted.width,
@@ -445,7 +442,7 @@ pub(super) mod tests {
     use super::*;
 
     pub(crate) fn png() -> Vec<u8> {
-        base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XklcAAAAASUVORK5CYII=").unwrap()
+        base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap()
     }
 
     #[test]
@@ -535,6 +532,25 @@ pub(super) mod tests {
             Some(shrunk.mime)
         );
         assert!(decode_png(b"file:///private/image.png".to_vec()).is_err());
+    }
+
+    /// mini-agent-quaxr / b32ii: pixels past the long edge shrink a paste
+    /// even under the byte limit; a truncated PNG is refused.
+    #[test]
+    fn decode_png_downscales_over_long_edge_and_rejects_truncated() {
+        let flat = image::RgbImage::from_pixel(4000, 100, image::Rgb([7, 7, 7]));
+        let mut wide = Vec::new();
+        image::DynamicImage::ImageRgb8(flat)
+            .write_to(
+                &mut std::io::Cursor::new(&mut wide),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(wide.len() < MAX_USER_IMAGE_BYTES);
+        let shrunk = decode_png(wide).unwrap();
+        assert_eq!(shrunk.info.width, 2000);
+        let full = crate::agent::tools::image_fit::tests::noisy_png(64, 64);
+        assert!(decode_png(full[..full.len() / 3].to_vec()).is_err());
     }
 
     #[test]
