@@ -287,7 +287,7 @@ impl AllowConfig {
 
     /// Bound-vs-ambient decision for one JS file effect path
     /// (mini-agent-c1o7m). Like the built-in file tools it is taken from the
-    /// home-expanded path via [`crate::agent::tools::resolve_tool_target`]:
+    /// home-expanded path via [`crate::agent::tools::resolve_tool_target_literal`]:
     /// a `~/` or `$HOME/` path that expands to an absolute path is ambient and
     /// is resolved (and reported) as that absolute path; only a path that is
     /// still relative after expansion goes through the captured workspace
@@ -295,7 +295,7 @@ impl AllowConfig {
     /// literal workspace-relative name.
     fn effect_target(&self, path: &str) -> EffectTargetPath<'_> {
         let resolved =
-            crate::agent::tools::resolve_tool_target(self.workspace_binding.as_ref(), path);
+            crate::agent::tools::resolve_tool_target_literal(self.workspace_binding.as_ref(), path);
         match (resolved.bound_relative, self.workspace_binding.as_ref()) {
             (Some(relative), Some(workspace)) => EffectTargetPath::Bound {
                 workspace,

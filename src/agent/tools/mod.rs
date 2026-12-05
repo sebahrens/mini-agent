@@ -179,6 +179,40 @@ pub(crate) fn resolve_tool_target(
     workspace: Option<&Arc<crate::paths::WorkspaceBinding>>,
     path: &str,
 ) -> ToolPath {
+    let target = resolve_tool_target_literal(workspace, path);
+    let (Some(workspace), Some(relative)) = (workspace, target.bound_relative.as_ref()) else {
+        return target;
+    };
+    if !relative
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return target;
+    }
+    match lexical_parent_resolution(workspace.root(), relative) {
+        // `a/../b` stays workspace-bound as `b`.
+        ParentResolution::Inside(relative) => ToolPath {
+            requested: workspace.root().join(&relative),
+            bound_relative: Some(relative),
+        },
+        // `../x` that leaves the root takes the same external-directory
+        // policy path as the equivalent absolute spelling.
+        ParentResolution::Outside(absolute) => ToolPath {
+            requested: absolute,
+            bound_relative: None,
+        },
+        ParentResolution::Unresolved => target,
+    }
+}
+
+/// [`resolve_tool_target`] without `..` resolution: a relative path is always
+/// workspace-bound and the capability layer refuses any `..`. The JS host
+/// keeps this form so its broker validation stays exactly as specified in the
+/// Phase 6 invariants.
+pub(crate) fn resolve_tool_target_literal(
+    workspace: Option<&Arc<crate::paths::WorkspaceBinding>>,
+    path: &str,
+) -> ToolPath {
     let expanded = PathBuf::from(crate::fs::expand_tilde(path));
     if expanded.is_absolute() {
         return ToolPath {
@@ -198,6 +232,55 @@ pub(crate) fn resolve_tool_target(
             bound_relative: None,
         },
     }
+}
+
+enum ParentResolution {
+    Inside(PathBuf),
+    Outside(PathBuf),
+    /// Nothing usable (a path that normalises to the root itself); the caller
+    /// keeps the original spelling and the capability layer decides.
+    Unresolved,
+}
+
+/// Lexically resolve `..` in a workspace-relative tool path (mini-agent-vkd3f).
+///
+/// Symlinks are deliberately not followed here: a result that stays inside the
+/// root remains bound to the workspace capability, and one that leaves it is
+/// handed to the ordinary external-directory check, whose canonicalisation and
+/// "path changed after permission check" guard still apply.
+fn lexical_parent_resolution(root: &Path, relative: &Path) -> ParentResolution {
+    use std::path::Component;
+    let mut inside: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut escaped = false;
+    for part in relative.components() {
+        match part {
+            Component::Normal(name) => inside.push(name),
+            Component::ParentDir => {
+                if inside.pop().is_none() {
+                    escaped = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !escaped {
+        if inside.is_empty() {
+            return ParentResolution::Unresolved;
+        }
+        return ParentResolution::Inside(inside.into_iter().collect());
+    }
+    let mut absolute = root.to_path_buf();
+    for part in relative.components() {
+        match part {
+            Component::Normal(name) => absolute.push(name),
+            Component::ParentDir => {
+                absolute.pop();
+            }
+            _ => {}
+        }
+    }
+    ParentResolution::Outside(absolute)
 }
 
 /// Re-open a workspace-bound mutation target after its permission prompt gave

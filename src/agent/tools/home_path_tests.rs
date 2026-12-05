@@ -283,3 +283,64 @@ async fn directory_tools_resolve_home_paths_through_the_ambient_path() {
     assert_eq!(found_dollar, found);
     fixture.assert_no_literal_home_in_workspace();
 }
+
+#[test]
+fn resolve_tool_target_parent_dir_outside_root_is_external() {
+    let fixture = Fixture::new();
+    let workspace = super::capture_workspace_binding(fixture.workspace.clone());
+
+    let escaped = resolve_tool_target(Some(&workspace), "../escaped.txt");
+    assert_eq!(escaped.requested, fixture.base.join("escaped.txt"));
+    assert_eq!(escaped.bound_relative, None);
+
+    let deep = resolve_tool_target(Some(&workspace), "a/../../b/c.txt");
+    assert_eq!(deep.requested, fixture.base.join("b/c.txt"));
+    assert_eq!(deep.bound_relative, None);
+
+    let inside = resolve_tool_target(Some(&workspace), "a/../b.txt");
+    assert_eq!(inside.requested, fixture.workspace.join("b.txt"));
+    assert_eq!(inside.bound_relative, Some(PathBuf::from("b.txt")));
+
+    // The JS host keeps the literal form: `..` stays bound and is refused by
+    // the capability layer.
+    let literal = super::resolve_tool_target_literal(Some(&workspace), "../escaped.txt");
+    assert_eq!(
+        literal.bound_relative,
+        Some(PathBuf::from("../escaped.txt"))
+    );
+}
+
+#[tokio::test]
+async fn write_parent_dir_escape_is_gated_by_external_directory_in_yolo_and_standard() {
+    for (mode, allowed) in [(SecurityMode::Yolo, true), (SecurityMode::Standard, false)] {
+        let fixture = Fixture::new();
+        let checker = PermissionChecker::new(
+            &PermissionConfigs::default(),
+            mode,
+            Some(fixture.workspace.clone()),
+            Some(vec!["standard".to_string()]),
+        )
+        .expect("valid permission fixture");
+        let outcome = WriteTool::new(Some(Arc::new(Mutex::new(checker))), None, None)
+            .with_workspace(fixture.workspace.clone())
+            .call(WriteArgs {
+                path: "../escaped.txt".into(),
+                content: "x\n".into(),
+                overwrite: false,
+            })
+            .await;
+        let target = fixture.base.join("escaped.txt");
+        if allowed {
+            let message = outcome.expect("yolo treats .. like an absolute external path");
+            assert!(
+                message.ends_with(&format!("to {}", target.display())),
+                "{message}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "x\n");
+        } else {
+            let error = outcome.expect_err("standard mode gates it").to_string();
+            assert!(error.contains("Permission denied"), "{error}");
+            assert!(!target.exists());
+        }
+    }
+}

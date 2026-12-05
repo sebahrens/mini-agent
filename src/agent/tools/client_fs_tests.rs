@@ -313,7 +313,20 @@ async fn a_client_cannot_widen_authority_outside_or_through_links() {
         .read(&tracker, "x")
         .call(read_args("../outside/secret.txt"))
         .await;
-    let edit = EditTool::new_with_tracker(None, None, None, tracker.clone())
+    // `..` now takes the external-directory policy like an absolute path
+    // (mini-agent-vkd3f), so the tools run under a real permission checker.
+    let checker = || {
+        Some(Arc::new(std::sync::Mutex::new(
+            crate::permission::checker::PermissionChecker::new(
+                &crate::permission::PermissionConfigs::default(),
+                crate::permission::SecurityMode::Standard,
+                Some(fixture.workspace.clone()),
+                Some(vec!["standard".to_string()]),
+            )
+            .expect("valid permission fixture"),
+        )))
+    };
+    let edit = EditTool::new_with_tracker(checker(), None, None, tracker.clone())
         .with_workspace(fixture.workspace.clone())
         .call(edit_args(
             "../outside/secret.txt",
@@ -321,7 +334,7 @@ async fn a_client_cannot_widen_authority_outside_or_through_links() {
             "pwned",
         ))
         .await;
-    let write = WriteTool::new_with_tracker(None, None, None, tracker.clone())
+    let write = WriteTool::new_with_tracker(checker(), None, None, tracker.clone())
         .with_workspace(fixture.workspace.clone())
         .call(WriteArgs {
             path: "../outside/secret.txt".into(),
