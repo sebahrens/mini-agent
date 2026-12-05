@@ -1048,10 +1048,7 @@ impl WorkspaceBinding {
                 if matches!(component, std::path::Component::CurDir) {
                     continue;
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "workspace capability requires a contained relative path",
-                ));
+                return Err(contained_path_error(path));
             };
             directory = match open_dir_no_follow(&directory, name) {
                 Ok(child) => child,
@@ -1076,10 +1073,7 @@ impl WorkspaceBinding {
                 std::path::Component::CurDir => {}
                 std::path::Component::Normal(part) => normalized.push(part),
                 _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "workspace capability requires a contained relative path",
-                    ));
+                    return Err(contained_path_error(path));
                 }
             }
         }
@@ -5522,4 +5516,17 @@ mod generic_workspace_open_tests {
         );
         assert!(binding.open_regular_relative(Path::new("folder")).is_err());
     }
+}
+
+/// Refusal for a path the workspace capability cannot hold. The leading
+/// phrase is matched by the ACP error classifier; the rest names the path and
+/// the policy that does apply (mini-agent-vkd3f).
+fn contained_path_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "workspace capability requires a contained relative path: '{}' resolves outside the workspace root; use an absolute path (external_directory permission rules decide whether it is allowed)",
+            path.display()
+        ),
+    )
 }

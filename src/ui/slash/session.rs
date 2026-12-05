@@ -342,7 +342,9 @@ pub(crate) fn parse_imported_session(
                 .values()
                 .find(|model| model.provider == session.provider && model.model == session.model)
             {
-                session.set_input_output_prices(model.resolved_prices());
+                session.set_input_output_prices(crate::ui::slash::quick_model_prices(
+                    cfg, model, None,
+                ));
             } else if let Some((input, output)) =
                 crate::config::Config::catalog_input_output_cost(&session.provider, &session.model)
             {

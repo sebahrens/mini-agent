@@ -1523,6 +1523,15 @@ fn provider_print_json_retains_progress_and_reports_terminal_failures() {
         );
         // mini-agent-494ld: parity fields on success and failure alike.
         assert_eq!(value["is_error"], outcome != "completed", "{outcome}");
+        // mini-agent-joh4i: a failure names its cause on stdout; success has no key.
+        if outcome == "completed" {
+            assert!(value.get("error").is_none(), "{value}");
+        } else {
+            assert!(
+                value["error"].as_str().is_some_and(|text| !text.is_empty()),
+                "{outcome}: {value}"
+            );
+        }
         assert!(value["duration_ms"].is_u64(), "{outcome}: {value}");
         assert!(value["num_turns"].is_u64(), "{outcome}: {value}");
         assert_eq!(value["total_cost_usd"], value["cost"], "{outcome}");

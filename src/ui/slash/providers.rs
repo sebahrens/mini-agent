@@ -868,11 +868,32 @@ pub(crate) fn resolve_model_target<'a>(
     }
 }
 
-fn quick_price_notice(quick: &config::QuickModelConfig) -> String {
-    quick.resolved_prices().map_or_else(
-        || "pricing unknown".to_owned(),
-        |(input, output)| format!("${input:.4}/M in  ${output:.4}/M out"),
-    )
+/// The price a quick alias bills at: its own explicit tiers first, then the
+/// same order a raw model id gets (live listing, `custom_providers` price
+/// table, embedded catalogue), so an alias that omits prices neither keeps a
+/// stale copy nor reads as unpriced (mini-agent-gbpf6, mini-agent-rlb1s).
+pub(crate) fn quick_model_prices(
+    cfg: &Config,
+    quick: &config::QuickModelConfig,
+    source: Option<&ListingKey>,
+) -> Option<(f64, f64)> {
+    quick
+        .resolved_prices()
+        .or_else(|| resolve_model_pricing(&quick.provider, &quick.model, cfg, source))
+}
+
+fn quick_price_notice(cfg: &Config, quick: &config::QuickModelConfig) -> String {
+    price_notice(quick_model_prices(cfg, quick, None))
+}
+
+fn price_notice(prices: Option<(f64, f64)>) -> String {
+    match prices {
+        None => "pricing unknown".to_owned(),
+        Some((input, output)) if input == 0.0 && output == 0.0 => {
+            "free (explicit zero price)".to_owned()
+        }
+        Some((input, output)) => format!("${input:.4}/M in  ${output:.4}/M out"),
+    }
 }
 
 async fn switch_model(ctx: &mut SlashCtx<'_>, arg: &str, force: bool) -> anyhow::Result<()> {
@@ -911,8 +932,10 @@ async fn switch_model(ctx: &mut SlashCtx<'_>, arg: &str, force: bool) -> anyhow:
             ctx.switch_client(&q.provider)?;
             apply_model(ctx, &q.model, Some(name)).await;
             // preserve v1.4.x pricing/cost tracking
-            let input_price = q.resolved_prices().map(|prices| prices.0).unwrap_or(0.0);
-            ctx.session.set_input_output_prices(q.resolved_prices());
+            let key = ctx.client.listing_key(&q.provider).ok();
+            let prices = quick_model_prices(ctx.cfg, q, key.as_ref());
+            let input_price = prices.map(|prices| prices.0).unwrap_or(0.0);
+            ctx.session.set_input_output_prices(prices);
             ctx.session
                 .set_cache_prices(crate::pricing::cache_prices_for_model(
                     &q.provider,
@@ -923,7 +946,7 @@ async fn switch_model(ctx: &mut SlashCtx<'_>, arg: &str, force: bool) -> anyhow:
                 ));
             write_result(
                 ctx.renderer,
-                format!("  quick model {} — {}", name, quick_price_notice(q)),
+                format!("  quick model {} — {}", name, price_notice(prices)),
             );
         }
         ModelTarget::Raw(id) => apply_model(ctx, id, None).await,
@@ -1006,7 +1029,7 @@ async fn handle_models(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result
                             name,
                             q.provider,
                             q.model,
-                            quick_price_notice(q)
+                            quick_price_notice(ctx.cfg, q)
                         ),
                     );
                 }
@@ -1186,7 +1209,7 @@ async fn handle_models_subagent(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyho
                         name,
                         q.provider,
                         q.model,
-                        quick_price_notice(q)
+                        quick_price_notice(ctx.cfg, q)
                     ),
                 );
             }
@@ -1230,7 +1253,7 @@ async fn handle_models_subagent(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyho
                 name,
                 q.provider,
                 q.model,
-                quick_price_notice(q)
+                quick_price_notice(ctx.cfg, q)
             ),
             crate::ui::C_AGENT,
         );
@@ -2067,5 +2090,61 @@ mod model_listing48_cancel_tests {
             &models
         ));
         drop(socket);
+    }
+}
+
+#[cfg(test)]
+mod quick_alias_price_tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "custom_providers": { "omlx": {
+                "provider_type": "openai",
+                "base_url": "http://127.0.0.1:1/v1",
+                "model_prices": { "Qwen4": { "input_token_cost": 0.0, "output_token_cost": 0.0 } }
+            } },
+            "quick_models": {
+                "omlx-qwen4": { "provider": "omlx", "model": "Qwen4" },
+                "nowhere": { "provider": "omlx", "model": "unlisted" },
+                "paid": { "provider": "omlx", "model": "Qwen4",
+                          "input_token_cost": 1.0, "output_token_cost": 2.0 }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rlb1s_alias_without_prices_uses_custom_provider_model_prices() {
+        let cfg = cfg();
+        let quick = &config::quick_models_map(&cfg)["omlx-qwen4"];
+        assert_eq!(quick.resolved_prices(), None);
+        assert_eq!(quick_model_prices(&cfg, quick, None), Some((0.0, 0.0)));
+        let notice = quick_price_notice(&cfg, quick);
+        assert!(
+            notice.contains("free") && !notice.contains("unknown"),
+            "{notice}"
+        );
+
+        let mut session = crate::session::Session::new("omlx", "Qwen4", 128_000, "");
+        session.set_input_output_prices(quick_model_prices(&cfg, quick, None));
+        assert_eq!(session.known_input_output_prices(), Some((0.0, 0.0)));
+        assert!(!session.cost_is_incomplete());
+    }
+
+    #[test]
+    fn quick_alias_price_order_and_unknown_notice() {
+        let cfg = cfg();
+        let quick = config::quick_models_map(&cfg);
+        assert_eq!(
+            quick_model_prices(&cfg, &quick["paid"], None),
+            Some((1.0, 2.0))
+        );
+        assert_eq!(quick_model_prices(&cfg, &quick["nowhere"], None), None);
+        assert_eq!(
+            quick_price_notice(&cfg, &quick["nowhere"]),
+            "pricing unknown"
+        );
+        assert!(quick_price_notice(&cfg, &quick["paid"]).contains("$1.0000/M in"));
     }
 }
