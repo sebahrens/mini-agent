@@ -27,7 +27,7 @@ pub fn format_time(rfc3339: &str) -> CompactString {
 pub fn render_session(
     renderer: &mut Renderer,
     session: &Session,
-    cli: &Cli,
+    _cli: &Cli,
     cfg: &Config,
     context: &ContextFiles,
 ) -> anyhow::Result<()> {
@@ -75,7 +75,7 @@ pub fn render_session(
     if session.messages.is_empty() {
         feed.push_line(
             BlockStyle::Welcome,
-            welcome_header(&cli.resolve_model(cfg), &context.workspace_root),
+            welcome_header(&session.model, &context.workspace_root),
         );
         feed.push_line(
             BlockStyle::Welcome,
@@ -878,6 +878,36 @@ mod sanitize_tests {
 
 #[cfg(test)]
 mod tests {
+    /// mini-agent-qszrw: the banner names the model the session runs (what the
+    /// footer shows), not the config default `--quick-model` replaced.
+    #[test]
+    fn welcome_banner_shows_session_model_not_config_default() {
+        let cli = crate::cli::Cli {
+            quick_model: Some("x".into()),
+            ..Default::default()
+        };
+        let cfg: crate::config::Config = toml::from_str(
+            "model = \"moonshotai/kimi-k3.1-pro\"\n[quick_models.x]\nprovider = \"openrouter\"\nmodel = \"deepseek/deepseek-v4-pro-0813\"\n",
+        )
+        .unwrap();
+        let session = crate::session::Session::new(
+            "openrouter",
+            "deepseek/deepseek-v4-pro-0813",
+            128_000,
+            "",
+        );
+        let context = crate::context::load(true);
+        let mut renderer = crate::ui::renderer::Renderer::for_app_test().unwrap();
+        super::render_session(&mut renderer, &session, &cli, &cfg, &context).unwrap();
+        let rows = renderer.feed_mut().lines(100);
+        let out = (0..rows.len())
+            .map(|i| rows[i].text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out.contains("deepseek/deepseek-v4-pro-0813"), "{out}");
+        assert!(!out.contains("kimi-k3.1-pro"), "{out}");
+    }
+
     #[test]
     fn replay_reasoning_shows_recorded_text_once_without_opaque_payloads_or_fake_duration() {
         use crate::config::ReasoningDisplay;
