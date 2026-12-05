@@ -449,6 +449,38 @@ pub fn build_lines(
             },
         });
     }
+    // Queued prompts are hidden state (they run later or return on an
+    // interrupt): a custom layout that omits `queue` still shows the count.
+    let places_queue = spec
+        .lines
+        .iter()
+        .flat_map(|line| &line.segments)
+        .any(|segment| segment.item == "queue");
+    if !places_queue
+        && ctx.queued_inputs > 0
+        && let Some(first) = lines.first_mut()
+    {
+        if !first.is_empty() {
+            first.push(StatusSpan::Text {
+                text: " ".to_string(),
+                fg: None,
+                bg: None,
+                layout: SpanLayout::Separator,
+            });
+        }
+        let label = format!("queue:{}", ctx.queued_inputs);
+        first.push(StatusSpan::Text {
+            text: label.clone(),
+            fg: None,
+            bg: None,
+            layout: SpanLayout::Item {
+                priority: item_priority("queue", None),
+                plain: label,
+                compact: None,
+                dynamic_color: false,
+            },
+        });
+    }
     lines
 }
 
