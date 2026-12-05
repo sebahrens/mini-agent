@@ -50,6 +50,7 @@ file. `mini-agent --provider groq --print-config` shows the expanded entry.
 | Fireworks AI | `fireworks` | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
 | Cerebras | `cerebras` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` |
 | LM Studio (local) | `lmstudio` | `http://127.0.0.1:1234/v1` | (no key; loopback) |
+| MTPLX (local) | `mtplx` | `http://127.0.0.1:8000/v1` | (no key; loopback) |
 
 The embedded model catalog has no tables for these vendors, so their models
 are unpriced (spend shows no cost) unless you add

@@ -71,6 +71,12 @@ pub(crate) const PRESETS: &[Preset] = &[
         base_url: "http://127.0.0.1:1234/v1",
         api_key_env: None,
     },
+    Preset {
+        name: "mtplx",
+        label: "MTPLX (local)",
+        base_url: "http://127.0.0.1:8000/v1",
+        api_key_env: None,
+    },
 ];
 
 /// The preset called `name`, if any.
