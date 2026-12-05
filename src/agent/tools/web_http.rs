@@ -1716,6 +1716,24 @@ impl NativeWebClient {
                 } else {
                     None
                 };
+                // A deny rule on the tool or the unresolved URL refuses before
+                // any DNS lookup so a denied call cannot leak data in the host
+                // name. Ask prompts still resolve first: the approval key
+                // includes the destinations.
+                if self.permission.as_ref().is_some_and(|perm| {
+                    perm.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .call_is_denied(tool, url.as_str())
+                }) {
+                    super::check_perm_with_suggestion(
+                        &self.permission,
+                        &self.ask_tx,
+                        tool,
+                        url.as_str(),
+                        None,
+                    )
+                    .await?;
+                }
                 let mut reprompts = 0;
                 let addresses = loop {
                     // Behind an environment proxy the proxy resolves DNS names,
@@ -2207,6 +2225,45 @@ pub(crate) mod web_http_tests {
             .to_string();
         assert!(error.contains("not a public network address"));
         assert_eq!(peer.count(), 1);
+    }
+    /// A deny rule refuses on the unresolved URL: the host here cannot
+    /// resolve, so reaching DNS would surface a resolution error instead of
+    /// the permission denial (mini-agent-z50uo).
+    #[tokio::test]
+    async fn web_http_deny_rule_refuses_before_dns_resolution() {
+        let peer = Peer::new(vec![]);
+        let mut client = fixture_client(&peer);
+        client.test_resolution = None;
+        client.test_resolution_queue = None;
+        let configs =
+            crate::permission::PermissionConfigs::from(crate::permission::PermissionConfig {
+                deny_entries: Some([("web_fetch".to_owned(), vec!["*".to_owned()])].into()),
+                ..Default::default()
+            });
+        let checker = Arc::new(Mutex::new(
+            crate::permission::checker::PermissionChecker::new(
+                &configs,
+                crate::permission::SecurityMode::Standard,
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
+        let client = client.with_permissions_for_test(Some(checker), None);
+        let error = client
+            .execute(
+                "https://secret-data.never-resolves.invalid/x",
+                &FetchRequest::get(),
+                "web_fetch",
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.to_lowercase().contains("dns"), "{error}");
+        assert!(!error.contains("resolve"), "{error}");
+        assert!(error.to_lowercase().contains("den"), "{error}");
+        assert_eq!(peer.count(), 0);
     }
     #[tokio::test]
     async fn web_http_sequential_fetches_reuse_one_keep_alive_connection() {

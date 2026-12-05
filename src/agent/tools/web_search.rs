@@ -440,6 +440,11 @@ mod web_search_tests {
         let user = async {
             let ask = rx.recv().await.unwrap().into_permission();
             tokio::time::sleep(delay).await;
+            // Paused time auto-advances whenever the runtime parks on real
+            // I/O, which would burn the post-approval budget while the
+            // loopback connect is refused. Resume the real clock before
+            // approving so only the (virtual) prompt wait is skipped.
+            tokio::time::resume();
             ask.reply
                 .send(crate::permission::ask::UserDecision::AllowOnce)
                 .unwrap();
