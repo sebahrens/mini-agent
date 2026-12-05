@@ -499,6 +499,7 @@ pub(crate) fn parse_config_content(path: &Path, content: &str) -> io::Result<Con
             io::Error::new(io::ErrorKind::InvalidData, message)
         }),
     }?;
+    drop_stale_builtin_quick_prices(&mut cfg);
     cfg.provenance.global_file = Some(path.to_path_buf());
     #[cfg(feature = "mcp")]
     {
@@ -655,6 +656,43 @@ pub fn config_file_path() -> PathBuf {
     resolve_config_path()
 }
 
+/// Prices older releases wrote into generated configs for the built-in
+/// aliases. They go stale, so generated defaults no longer carry prices; the
+/// constants remain only to recognise (and ignore) those stale copies when the
+/// user has since pointed the alias at another model (mini-agent-gbpf6).
+const LEGACY_QUICK_DEFAULTS: [(&str, &str, f64, f64); 2] = [
+    (
+        "deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash",
+        0.0983,
+        0.1966,
+    ),
+    ("deepseek-v4-pro", "deepseek/deepseek-v4-pro", 0.435, 0.87),
+];
+
+/// Drop shipped-default prices from a built-in alias whose model id the user
+/// changed; explicit prices on the shipped id, or any other price, are kept.
+pub(crate) fn drop_stale_builtin_quick_prices(cfg: &mut Config) {
+    let Some(map) = cfg.quick_models.as_mut() else {
+        return;
+    };
+    for (name, shipped_model, input, output) in LEGACY_QUICK_DEFAULTS {
+        let Some(quick) = map.get_mut(name) else {
+            continue;
+        };
+        if quick.model != shipped_model
+            && quick.input_token_cost == Some(input)
+            && quick.output_token_cost == Some(output)
+        {
+            quick.input_token_cost = None;
+            quick.output_token_cost = None;
+            cfg.load_warnings.push(format!(
+                "built-in default prices dropped for quick model {name} (its model differs from the shipped one); remove input_token_cost/output_token_cost or set real prices"
+            ));
+        }
+    }
+}
+
 fn default_quick_models() -> HashMap<String, QuickModelConfig> {
     let mut map = HashMap::new();
     map.insert(
@@ -662,8 +700,8 @@ fn default_quick_models() -> HashMap<String, QuickModelConfig> {
         QuickModelConfig {
             provider: CompactString::new("openrouter"),
             model: CompactString::new("deepseek/deepseek-v4-flash"),
-            input_token_cost: Some(0.0983),
-            output_token_cost: Some(0.1966),
+            input_token_cost: None,
+            output_token_cost: None,
             cache_read_token_cost: None,
             cache_write_token_cost: None,
             cache_write_1h_token_cost: None,
@@ -678,8 +716,8 @@ fn default_quick_models() -> HashMap<String, QuickModelConfig> {
         QuickModelConfig {
             provider: CompactString::new("openrouter"),
             model: CompactString::new("deepseek/deepseek-v4-pro"),
-            input_token_cost: Some(0.435),
-            output_token_cost: Some(0.87),
+            input_token_cost: None,
+            output_token_cost: None,
             cache_read_token_cost: None,
             cache_write_token_cost: None,
             cache_write_1h_token_cost: None,
@@ -7293,5 +7331,64 @@ mod config_package_tests {
             assert_eq!(cfg.provider.as_deref(), Some("openrouter"), "{vars:?}");
             assert_eq!(cfg.model.as_deref(), Some("deepseek-v4-pro"));
         }
+    }
+}
+
+#[cfg(test)]
+mod quick_price_tests {
+    use super::*;
+
+    fn parsed(model: &str, prices: &str) -> Config {
+        parse_config_content(
+            Path::new("config.toml"),
+            &format!("[quick_models.deepseek-v4-pro]\nprovider = \"openrouter\"\nmodel = \"{model}\"\n{prices}"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn gbpf6_default_quick_models_carry_no_prices() {
+        for (name, quick) in default_quick_models() {
+            assert!(quick.input_token_cost.is_none(), "{name}");
+            assert!(quick.output_token_cost.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn gbpf6_stale_builtin_prices_ignored_when_model_overridden() {
+        let cfg = parsed(
+            "deepseek/deepseek-v4-pro-0813",
+            "input_token_cost = 0.435\noutput_token_cost = 0.87\n",
+        );
+        let quick = &cfg.quick_models.as_ref().unwrap()["deepseek-v4-pro"];
+        assert_eq!(quick.input_token_cost, None);
+        assert_eq!(quick.output_token_cost, None);
+        assert!(
+            cfg.load_warnings
+                .iter()
+                .any(|warning| warning.contains("deepseek-v4-pro")),
+            "{:?}",
+            cfg.load_warnings
+        );
+    }
+
+    #[test]
+    fn gbpf6_same_model_keeps_explicit_prices() {
+        let cfg = parsed(
+            "deepseek/deepseek-v4-pro",
+            "input_token_cost = 0.435\noutput_token_cost = 0.87\n",
+        );
+        let quick = &cfg.quick_models.as_ref().unwrap()["deepseek-v4-pro"];
+        assert_eq!(quick.resolved_prices(), Some((0.435, 0.87)));
+        assert!(cfg.load_warnings.is_empty());
+        // Other explicit prices on an overridden id are the user's own.
+        let own = parsed(
+            "deepseek/deepseek-v4-pro-0813",
+            "input_token_cost = 0.13\noutput_token_cost = 4.4\n",
+        );
+        assert_eq!(
+            own.quick_models.as_ref().unwrap()["deepseek-v4-pro"].resolved_prices(),
+            Some((0.13, 4.4))
+        );
     }
 }

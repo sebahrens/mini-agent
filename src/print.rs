@@ -800,8 +800,10 @@ pub(crate) fn claude_stream_records(event: serde_json::Value) -> Vec<serde_json:
             records.push(delta);
             records
         }
-        // Extension records never land inside a content block's frame: the
-        // open block (not the message) ends first (mini-agent-s940q).
+        // The native usage record is not a Claude SDK type; the same numbers ride
+        // on `assistant.message.usage` and `result.usage`, so it is dropped. The
+        // open block still ends first so later records do not land inside its
+        // frame (mini-agent-s940q, mini-agent-qyw4x).
         Some("usage") => {
             let mut state = CLAUDE_STREAM
                 .lock()
@@ -813,7 +815,6 @@ pub(crate) fn claude_stream_records(event: serde_json::Value) -> Vec<serde_json:
                     &session_id,
                 ));
             }
-            records.push(event);
             records
         }
         _ => vec![event],
@@ -1684,6 +1685,7 @@ pub(crate) fn emit_fatal_config_record(message: &str) {
             anthropic_native: false,
             input_token_cost: 0.0,
             output_token_cost: 0.0,
+            prices_known: false,
             cache_prices: crate::pricing::CachePrices::default(),
         },
         HeadlessStopReason::Failed,
@@ -1796,6 +1798,7 @@ async fn emit_headless_failure_reason(
             anthropic_native: false,
             input_token_cost: 0.0,
             output_token_cost: 0.0,
+            prices_known: false,
             cache_prices: crate::pricing::CachePrices::default(),
         },
         reason,
@@ -2780,6 +2783,8 @@ pub(crate) struct HeadlessPricing {
     pub anthropic_native: bool,
     pub input_token_cost: f64,
     pub output_token_cost: f64,
+    /// Whether the prices are known; an explicit zero is a known free price.
+    pub prices_known: bool,
     pub cache_prices: crate::pricing::CachePrices,
 }
 
@@ -2792,13 +2797,16 @@ impl HeadlessPricing {
             anthropic_native: cfg.is_anthropic_native(&session.provider),
             input_token_cost: session.input_token_cost,
             output_token_cost: session.output_token_cost,
+            prices_known: session.known_input_output_prices().is_some(),
             cache_prices,
         }
     }
 
-    /// No input or output price is known, so any reported cost is 0 by lack of data.
+    /// No input or output price is known, so any reported cost is 0 by lack of
+    /// data. An explicitly configured zero price is known (free), not unpriced
+    /// (mini-agent-rlb1s).
     pub(crate) fn is_unpriced(self) -> bool {
-        !(self.input_token_cost > 0.0 || self.output_token_cost > 0.0)
+        !self.prices_known
     }
 
     pub(crate) fn cost(self, usage: Usage) -> f64 {
@@ -5552,6 +5560,7 @@ mod tests {
                 input_token_cost: 3.0,
                 cache_prices: crate::pricing::CachePrices::default(),
                 output_token_cost: 15.0,
+                prices_known: true,
             },
             super::HeadlessStopReason::Completed,
             #[cfg(feature = "goal")]
@@ -5584,6 +5593,7 @@ mod tests {
             anthropic_native: false,
             input_token_cost: 0.0,
             output_token_cost: 0.0,
+            prices_known: false,
             cache_prices: crate::pricing::CachePrices::default(),
         };
         for (reason, expected) in [
@@ -5717,7 +5727,6 @@ mod tests {
 
         // Records with no Claude counterpart pass through byte-identical.
         for passthrough in [
-            json!({"type":"usage","usage":{},"cumulative":{}}),
             json!({"type":"control_request","request_id":"perm_1"}),
             json!({"type":"file_mutation","id":"x"}),
         ] {
@@ -5726,6 +5735,20 @@ mod tests {
                 vec![passthrough]
             );
         }
+
+        // mini-agent-qyw4x: the native usage record is dropped in this schema,
+        // but an open block is still closed first.
+        let usage = json!({"type":"usage","usage":{},"cumulative":{}});
+        super::claude_stream_records(json!({
+            "type":"text_delta","message_id":"msg_2","text":"again","truncated":false
+        }));
+        let dropped = super::claude_stream_records(usage.clone());
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0]["event"]["type"], "content_block_stop");
+        assert!(super::claude_stream_records(usage).is_empty());
+        super::claude_stream_records(json!({
+            "type":"assistant_text","text":"again","truncated":false
+        }));
     }
 
     #[test]
@@ -5771,6 +5794,7 @@ mod tests {
                     anthropic_native: false,
                     input_token_cost,
                     output_token_cost,
+                    prices_known: input_token_cost > 0.0 || output_token_cost > 0.0,
                     cache_prices: crate::pricing::CachePrices::default(),
                 },
                 super::HeadlessStopReason::Completed,
@@ -5785,6 +5809,16 @@ mod tests {
         assert_eq!(unpriced["cost_unpriced"], true);
         assert_eq!(unpriced["usage"]["cached_input_tokens"], 4);
         assert!(render(3.0, 15.0).get("cost_unpriced").is_none());
+    }
+
+    #[test]
+    fn rlb1s_explicit_zero_price_is_not_unpriced() {
+        let cfg = crate::config::Config::default();
+        let mut session = crate::session::Session::new("openrouter", "m", 128_000, "");
+        session.set_input_output_prices(Some((0.0, 0.0)));
+        assert!(!super::HeadlessPricing::from_session(&session, &cfg).is_unpriced());
+        session.set_input_output_prices(None);
+        assert!(super::HeadlessPricing::from_session(&session, &cfg).is_unpriced());
     }
 
     #[tokio::test]

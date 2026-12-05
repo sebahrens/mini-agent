@@ -937,7 +937,7 @@ Accepted top-level keys:
 | `editor`                  | string  | Editor command for `Ctrl+G` (default: `$EDITOR` environment variable, then `editor`; there is no implicit `nano` fallback).                                                  |
 | `api_keys`                | object  | Map of provider names to API keys (e.g. `"openai": "sk-..."`). Used as fallback when the corresponding env var is not set. Custom providers are isolated: an entry named `local-vllm` only consults `api_key_env` and `api_keys["local-vllm"]`, never `OPENAI_API_KEY` or `api_keys["openai"]`, so a vendor key is never sent to a third-party `base_url`. This also holds for an entry that shadows a built-in name (`custom`, `openai`, `google`, ...); see Custom provider credentials below. |
 | `cache_ttl` | string | Owner global setting: `"5m"` (default) or `"1h"` for Anthropic-native routes. Project layers cannot change it. Other protocols retain their existing caching behavior. One-hour writes require a reported TTL usage breakdown for known cost. |
-| `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "context_window"?, "input_token_cost"?, "output_token_cost"?, "cache_read_token_cost"?, "cache_write_token_cost"?, "cache_write_1h_token_cost"?, "temperature"?, "extra_body"? }`. Per-entry `context_window` overrides the catalog unless the global `context_window` is set. Can be switched with `/models <name>` or `--quick-model=<name>`. See Provider-specific request body parameters below for `extra_body`. |
+| `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "context_window"?, "input_token_cost"?, "output_token_cost"?, "cache_read_token_cost"?, "cache_write_token_cost"?, "cache_write_1h_token_cost"?, "temperature"?, "extra_body"? }`. Per-entry `context_window` overrides the catalog unless the global `context_window` is set. Can be switched with `/models <name>` or `--quick-model=<name>`. An entry that omits its prices is priced like a raw model id (live listing, then the `custom_providers` price table, then the embedded catalogue); generated default configs carry no prices for the built-in aliases, and shipped default prices left on an alias whose `model` was changed are ignored with a load warning. See Provider-specific request body parameters below for `extra_body`. |
 | `prompt_to_model`         | object  | Map of prompt names to quick-model names (e.g. `plan = "glm-52"`). When switching to a prompt, mini-agent automatically switches to the corresponding quick model. Empty-string values are treated as "no change". See Prompt-to-model switching below. |
 | `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature. When omitted, recommended MCPs are auto-configured (see below).                                                   |
 | `enable-exa-mcp`          | boolean | Auto-configure the Exa Web Search MCP server. Default: `true`.                                                                                                         |
@@ -2177,7 +2177,9 @@ for both the main session and subagent/advisor/judge calls.
 
 A custom provider with no `model_prices` entry (and no catalog or listing
 price) is unpriced: headless `--output json` reports `"cost": 0` and
-adds `"cost_unpriced": true`, so 0 means "not priced", not "free". Cached
+adds `"cost_unpriced": true`, so 0 means "not priced", not "free". An explicit
+zero in `model_prices` (or a quick model) is a known free price: it is not
+`cost_unpriced`, and `/model` shows "free (explicit zero price)". Cached
 tokens are read from the response's `prompt_tokens_details.cached_tokens`
 (Chat Completions) and stay 0 when the gateway omits that field.
 
@@ -2812,6 +2814,11 @@ a path is also matched in its verbatim spelling, matching rules combine
 fail-closed instead (deny, then ask, then allow). A matching `external_directory`
 `ask` prompts in every mode, including `guarded` reads and
 `yolo`; yolo only skips the prompt for external paths that match no rule.
+A relative path with `..` is resolved lexically first: if it stays inside the
+workspace (`a/../b`) it is an ordinary workspace path, and if it leaves the
+workspace (`../x`) it is treated exactly like the equivalent absolute path, so
+`../x` and `/abs/x` follow the same `external_directory` rules and yolo
+semantics for read, write, edit, grep, find_files, list_dir and notebook tools.
 
 Tool argument validation happens before permissions or execution. `read.limit` must
 be positive (including an effective configured default); invalid windows return a

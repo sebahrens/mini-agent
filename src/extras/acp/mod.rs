@@ -6687,6 +6687,7 @@ fn headless_pricing_for_run(run: &crate::spend::run::Run) -> crate::print::Headl
         anthropic_native: run.prices.anthropic_native,
         input_token_cost: run.prices.input.unwrap_or(0.0),
         output_token_cost: run.prices.output.unwrap_or(0.0),
+        prices_known: run.prices.input.is_some() && run.prices.output.is_some(),
         cache_prices: crate::pricing::CachePrices {
             read: run.prices.cache_read,
             write: run.prices.cache_write,

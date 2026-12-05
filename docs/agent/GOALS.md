@@ -30,6 +30,9 @@ mini-agent --provider openrouter -p --goal "make the migration idempotent" \
   --goal-check "cargo test"
 ```
 
+With `-p`, `--goal` needs no positional prompt: the objective is sent as the first-round prompt
+(`--goal-resume` alone sends "Continue working toward the goal.").
+
 ## How it runs
 
 A goal advances in **rounds**. One round is one agent run followed by one gate evaluation that

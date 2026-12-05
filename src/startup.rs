@@ -19,6 +19,22 @@ use crate::session::{self, Session};
 #[error("{0}")]
 pub(crate) struct HeadlessUsageError(pub(crate) String);
 
+/// First-round prompt for `-p --goal <objective>` / `-p --goal-resume` when no
+/// positional prompt is given. Only an all-blank prompt is replaced, so a typed
+/// prompt keeps its meaning and blank `-p` without a goal still fails.
+#[cfg(feature = "goal")]
+fn goal_objective_prompt(cli: &mut Cli) {
+    if !cli.print || cli.message.iter().any(|part| !part.trim().is_empty()) {
+        return;
+    }
+    let objective = cli.goal_args.goal.as_deref().map(str::trim).unwrap_or("");
+    if !objective.is_empty() {
+        cli.message = vec![objective.to_owned()];
+    } else if cli.goal_args.goal_resume {
+        cli.message = vec!["Continue working toward the goal.".to_owned()];
+    }
+}
+
 async fn validate_headless_prompt(cli: &Cli, workspace: &std::path::Path) -> anyhow::Result<()> {
     if !cli.print
         || cli.message.iter().any(|part| !part.trim().is_empty())
@@ -79,7 +95,7 @@ fn resolve_startup_model_pricing(
     openrouter_model: Option<&str>,
 ) -> Option<(f64, f64)> {
     if let Some(quick) = selected_startup_quick_model(cli, cfg, provider, model, openrouter_model) {
-        return quick.resolved_prices();
+        return crate::ui::slash::quick_model_prices(cfg, &quick, None);
     }
     crate::ui::slash::resolve_model_pricing(provider, model, cfg, None)
 }
@@ -125,7 +141,7 @@ pub(crate) fn diagnostic_startup_pricing(
         std::env::var("OPENROUTER_MODEL").ok().as_deref(),
     ) {
         return (
-            quick.resolved_prices(),
+            crate::ui::slash::quick_model_prices(cfg, &quick, None),
             if cli.quick_model_name(cfg).is_some() {
                 "selected quick-model configuration"
             } else {
@@ -709,8 +725,9 @@ fn apply_startup_prompt_model(
     *model = qmc.model.clone();
     session.model = qmc.model.clone();
     session.provider = qmc.provider.clone();
-    let input_price = qmc.resolved_prices().map(|prices| prices.0).unwrap_or(0.0);
-    session.set_input_output_prices(qmc.resolved_prices());
+    let prices = crate::ui::slash::quick_model_prices(cfg, &qmc, None);
+    let input_price = prices.map(|prices| prices.0).unwrap_or(0.0);
+    session.set_input_output_prices(prices);
     session.set_cache_prices(crate::pricing::cache_prices_for_model(
         &qmc.provider,
         &qmc.model,
@@ -1746,6 +1763,8 @@ impl Startup {
         is_interactive: bool,
     ) -> anyhow::Result<Self> {
         crate::output_schema::prepare(&mut cli)?;
+        #[cfg(feature = "goal")]
+        goal_objective_prompt(&mut cli);
         validate_headless_prompt(&cli, workspace.root()).await?;
         #[cfg(feature = "subagents")]
         let headless_agent_directive =
@@ -3301,7 +3320,7 @@ impl Startup {
         );
         let provider = entry.provider.clone();
         let model = entry.model.clone();
-        let prices = entry.resolved_prices();
+        let prices = crate::ui::slash::quick_model_prices(&self.cfg, entry, None);
         let client = provider::create_client(
             &provider,
             self.cli.api_key_for(&self.cfg, &provider),
@@ -4164,6 +4183,16 @@ impl Startup {
             } else {
                 None
             };
+            // A failed run names its cause in `error` (the text stderr gets),
+            // so a script reading only stdout can tell why (mini-agent-joh4i).
+            let error_text = if matches!(stop_reason, crate::print::HeadlessStopReason::Failed) {
+                failure
+                    .as_ref()
+                    .map(|error| format!("{error:#}"))
+                    .or_else(|| persistence_failure.as_ref().map(|e| format!("{e:#}")))
+            } else {
+                None
+            };
             let result_text =
                 if matches!(stop_reason, crate::print::HeadlessStopReason::Interrupted) {
                     crate::print::interrupted_result(&response)
@@ -4191,6 +4220,9 @@ impl Startup {
             }
             if let Some(detail) = &stop_detail {
                 rendered["stop_detail"] = detail.clone().into();
+            }
+            if let Some(error) = error_text {
+                rendered["error"] = error.into();
             }
             if schema.is_some() {
                 rendered["result_json"] = schema_outcome
@@ -6346,6 +6378,27 @@ fn tool_set_label(no_tools: bool, allowlist: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "goal")]
+    #[test]
+    fn headless_goal_without_prompt_uses_objective() {
+        use super::goal_objective_prompt;
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let mut cli =
+                Cli::parse_from(std::iter::once("mini-agent").chain(args.iter().copied()));
+            goal_objective_prompt(&mut cli);
+            cli.message
+        };
+        assert_eq!(parse(&["-p", "--goal", " x "]), ["x"]);
+        assert_eq!(parse(&["-p", "--goal", "x", "typed"]), ["typed"]);
+        assert!(parse(&["-p"]).is_empty());
+        assert!(parse(&["-p", "--goal", "  "]).is_empty());
+        assert_eq!(
+            parse(&["-p", "--goal-resume"]),
+            ["Continue working toward the goal."]
+        );
+    }
+
     #[cfg(feature = "mcp")]
     #[test]
     fn recommended_mcp_questions_survive_a_non_interactive_first_run() {

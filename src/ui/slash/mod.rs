@@ -40,7 +40,8 @@ mod loop_command_tests;
 mod session_restore_tests;
 
 pub(crate) use providers::{
-    cached_model_ids, model_cache_generation, resolve_model_pricing, warm_model_cache,
+    cached_model_ids, model_cache_generation, quick_model_prices, resolve_model_pricing,
+    warm_model_cache,
 };
 #[cfg(all(test, feature = "export"))]
 pub(crate) use session::parse_imported_session;
@@ -338,8 +339,9 @@ impl SlashCtx<'_> {
             .await;
         *self.agent = Some(new_agent);
 
-        let input_price = qmc.resolved_prices().map(|prices| prices.0).unwrap_or(0.0);
-        self.session.set_input_output_prices(qmc.resolved_prices());
+        let prices = quick_model_prices(self.cfg, &qmc, None);
+        let input_price = prices.map(|prices| prices.0).unwrap_or(0.0);
+        self.session.set_input_output_prices(prices);
         self.session
             .set_cache_prices(crate::pricing::cache_prices_for_model(
                 &qmc.provider,
@@ -498,8 +500,9 @@ pub(crate) async fn apply_prompt_model(
             .await,
     );
 
-    let input_price = qmc.resolved_prices().map(|prices| prices.0).unwrap_or(0.0);
-    ui.session.set_input_output_prices(qmc.resolved_prices());
+    let prices = quick_model_prices(ui.cfg, &qmc, None);
+    let input_price = prices.map(|prices| prices.0).unwrap_or(0.0);
+    ui.session.set_input_output_prices(prices);
     ui.session
         .set_cache_prices(crate::pricing::cache_prices_for_model(
             &qmc.provider,

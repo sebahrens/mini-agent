@@ -747,12 +747,16 @@ as Enter wait until the command ends.
 Works in both TUI and `--print` mode.
 In `--print` mode, a failed command or empty `!` exits nonzero. Captured output is still
 rendered and saved before reporting a command failure; `--output json` marks that result
-with `"stop_reason":"failed"`.
+with `"stop_reason":"failed"`. A run that fails mid-flight (for example a provider 401) adds an
+`error` string with the same text stderr receives; successful results carry no `error` key.
 
 An empty or whitespace-only `-p` prompt is a local usage error (exit 2) before
 provider and session initialization. Text mode reports `no prompt given` on
 stderr; `--output json` (or the final `--output stream-json` record) emits a result with `stop_reason: "failed"`, zero usage
 and cost, and the same message. No provider request or session message is created.
+`-p --goal <objective>` needs no prompt: the objective is the first-round prompt, and
+`-p --goal-resume` without a prompt sends "Continue working toward the goal."; a blank
+`--goal` value still fails as above.
 
 `@agent:<name>` mentions in a `-p` prompt are plain text unless the opt-in
 `headless_agent_mentions = true` config key is set (default off, so scripts that
