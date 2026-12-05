@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import unittest
 import shlex
+import shutil
 from pathlib import Path
 
 from scripts import check_feature_graph
@@ -68,6 +69,23 @@ def top_level_split(expression: str, operator: str) -> list[str]:
     terms.append(expression[start:].strip())
     return terms
 
+
+
+def bash_4_or_newer() -> str | None:
+    """A bash that has `mapfile`; macOS /bin/bash is 3.2 (mini-agent-nwess)."""
+    for candidate in dict.fromkeys(
+        filter(None, (shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash"))
+    ):
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", "echo ${BASH_VERSINFO[0]}"],
+                capture_output=True, text=True, timeout=10,
+            )
+        except OSError:
+            continue
+        if probe.stdout.strip().isdigit() and int(probe.stdout.strip()) >= 4:
+            return candidate
+    return None
 
 class ConditionParserTests(unittest.TestCase):
     def test_precedence_bug_is_visible_at_top_level(self) -> None:
@@ -224,6 +242,9 @@ class Phase6CiWorkflowTests(unittest.TestCase):
         self.assertIn(integration, step)
 
     def test_native_workspace_step_rejects_zero_tests_and_false_success(self) -> None:
+        bash = bash_4_or_newer()
+        if bash is None:
+            self.skipTest("the Linux step script uses mapfile and needs bash 4 or newer")
         linux = job_body(self.workflow, "linux-sandbox-policy")
         step = linux.split("- name: Test native Linux workspace real paths and snapshot authority", 1)[1].split("- name:", 1)[0]
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
@@ -253,7 +274,7 @@ class Phase6CiWorkflowTests(unittest.TestCase):
                     stub.chmod(0o755)
                 # This simulator starts eight separate test subprocesses;
                 # allow bounded scheduling slack on a busy developer host.
-                result = subprocess.run(["bash", "-c", script], cwd=root,
+                result = subprocess.run([bash, "-c", script], cwd=root,
                     env={**os.environ, "PATH": str(binary) + os.pathsep + os.environ.get("PATH", "")},
                     capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode == 0, succeeds, result.stderr)
