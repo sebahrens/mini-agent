@@ -343,6 +343,9 @@ pub struct InputEditor {
     pub(crate) picker_hidden: bool,
     pub buffer: CompactString,
     pub cursor: usize,
+    /// Text restored after an interrupt (mini-agent-miame): while the buffer
+    /// still equals it, the first typed character or paste replaces it.
+    restored_draft: Option<CompactString>,
     history: Vec<CompactString>,
     history_pos: Option<usize>,
     draft: Option<CompactString>,
@@ -409,6 +412,7 @@ impl InputEditor {
             pastes: Vec::new(),
             picker_hidden: false,
             buffer: CompactString::new(""),
+            restored_draft: None,
             cursor: 0,
             history: Vec::new(),
             history_pos: None,
@@ -515,6 +519,7 @@ impl InputEditor {
     }
 
     pub fn clear_buffer(&mut self) {
+        self.restored_draft = None;
         self.clear_undo();
         self.pastes.clear();
         self.buffer.clear();
@@ -540,6 +545,7 @@ impl InputEditor {
     /// Replace the input buffer with `text`, cursor at the end. Used by the
     /// rewind flow to drop the chosen user turn back into the box for editing.
     pub fn load_text(&mut self, text: &str) {
+        self.restored_draft = None;
         self.clear_undo();
         self.pastes.clear();
         // History text (imported or foreign sessions) is untrusted: strip
@@ -1179,7 +1185,27 @@ impl InputEditor {
         result
     }
 
+    /// Mark the current buffer as a prompt restored after an interrupt: the
+    /// first typed character or paste replaces it (the old text goes to the
+    /// kill ring, so Ctrl+Y recovers it); any other key keeps it editable.
+    pub(crate) fn mark_restored_draft(&mut self) {
+        self.restored_draft = (!self.buffer.is_empty()).then(|| self.buffer.clone());
+    }
+
+    /// Drop a restored draft that the next insertion replaces; always ends
+    /// the restored state.
+    fn replace_restored_draft(&mut self, inserts: bool) {
+        let Some(restored) = self.restored_draft.take() else {
+            return;
+        };
+        if inserts && self.buffer == restored && self.pastes.is_empty() {
+            self.push_kill(restored);
+            self.clear_buffer();
+        }
+    }
+
     pub fn handle_paste(&mut self, data: String) {
+        self.replace_restored_draft(!sanitize_paste(&data).is_empty());
         let before = self.undo_snapshot();
         self.handle_paste_inner(data);
         self.record_undo(before);
@@ -1248,6 +1274,13 @@ impl InputEditor {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<CompactString> {
+        self.replace_restored_draft(
+            matches!(key.code, KeyCode::Char(_))
+                && key.kind != crossterm::event::KeyEventKind::Release
+                && KeyModifiers::SHIFT.contains(key.modifiers)
+                && (!self.vim.enabled || self.vim.mode == vim::VimMode::Insert)
+                && !self.keybindings.is_explicit_binding(key),
+        );
         self.clamp_cursor();
         if self.picker.as_ref().is_some_and(Picker::active) {
             return self.handle_operator_draft_key(key);
@@ -2478,6 +2511,69 @@ mod settings_history_tests {
         assert_eq!(busy.buffer, "draft");
         assert_eq!(busy.history.len(), 2);
         assert!(busy.kill_ring.is_empty());
+    }
+
+    fn press(input: &mut InputEditor, code: KeyCode) -> Option<CompactString> {
+        input.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn restored(text: &str) -> InputEditor {
+        let mut input = InputEditor::new();
+        input.load_text(text);
+        input.mark_restored_draft();
+        input
+    }
+
+    #[test]
+    fn restored_draft_is_replaced_by_first_typed_char() {
+        let mut input = restored("old prompt");
+        press(&mut input, KeyCode::Char('x'));
+        assert_eq!(input.buffer, "x");
+        assert_eq!(
+            input.kill_ring.first().map(|s| s.as_str()),
+            Some("old prompt")
+        );
+        press(&mut input, KeyCode::Char('y'));
+        assert_eq!(input.buffer, "xy", "only the first key replaces");
+    }
+
+    #[test]
+    fn restored_draft_survives_cursor_and_edit_keys() {
+        let mut input = restored("old prompt");
+        press(&mut input, KeyCode::Left);
+        press(&mut input, KeyCode::Backspace);
+        assert_eq!(input.buffer, "old promt");
+        press(&mut input, KeyCode::Char('z'));
+        assert!(input.buffer.contains('z') && input.buffer.starts_with("old prom"));
+        assert!(input.kill_ring.is_empty());
+    }
+
+    #[test]
+    fn restored_draft_enter_resubmits_unchanged() {
+        let mut input = restored("old prompt");
+        assert_eq!(
+            press(&mut input, KeyCode::Enter).as_deref(),
+            Some("old prompt")
+        );
+    }
+
+    #[test]
+    fn paste_replaces_restored_draft() {
+        let mut input = restored("old prompt");
+        input.handle_paste("fresh".into());
+        assert_eq!(input.buffer, "fresh");
+        assert_eq!(
+            input.kill_ring.first().map(|s| s.as_str()),
+            Some("old prompt")
+        );
+    }
+
+    #[test]
+    fn restored_draft_stays_when_a_control_key_comes_first() {
+        let mut input = restored("old prompt");
+        input.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        press(&mut input, KeyCode::Char('!'));
+        assert_eq!(input.buffer, "old prompt!");
     }
 
     #[test]
