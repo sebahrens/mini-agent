@@ -550,14 +550,24 @@ stable while the tree is unchanged.
 
 Both recursive searches visit at most 100,000 directory entries and descend at
 most 256 directories. Grep additionally reads at most 100 MiB per call, loads at
-most 10 MiB per file (including files that grow during a read), and inspects at most
-100,000 multiline matches and 100,000 touched source lines per file. A byte-budget-ending file is skipped rather
-than searched as an incomplete prefix. Files skipped for the 10 MiB per-file limit,
-for binary content (a NUL byte in the first 8 KiB; BOM-marked UTF-16 LE/BE text is decoded and searched like read and edit do, invalid UTF-16 still counts as binary) or
-for a read error are counted: a directory search appends `[skipped N files not
-searched: M larger than the 10 MiB per-file search limit, K binary ...]`, also after
+most 10 MiB per file into memory (including files that grow during a read), and inspects at most
+100,000 multiline matches and 100,000 touched source lines per file. A non-multiline search
+streams a text file above 10 MiB line by line (memory is one line, clipped at 1 MiB, plus the
+context window), so a large log can be searched with the normal result cap, offset and context
+options; its bytes count against the 100 MiB budget, and when the budget ends inside such a file
+the matches found so far are kept and the partial-result notice names that file. Outside the
+streaming path a byte-budget-ending file is skipped rather than searched as an incomplete prefix.
+Multiline searches and UTF-16 files above 10 MiB need the whole file in memory and are skipped
+(a named file returns an error saying so), as are binary files (a NUL byte in the first 8 KiB;
+BOM-marked UTF-16 LE/BE text is decoded and searched like read and edit do, invalid UTF-16 still
+counts as binary) and files with a read error. Skipped files are counted: a directory search
+appends `[skipped N files not searched: M larger than the 10 MiB per-file search limit (only
+multiline and UTF-16 searches need the whole file in memory), K binary ...]`, also after
 `No matches found.`, so absence of a match is never claimed for them. Naming such a
-file explicitly as `path` returns an error naming the limit instead of an empty result. Binary sniffing consumes the same byte
+file explicitly as `path` returns an error naming the limit instead of an empty result. The JS
+`grep` host function streams large text files the same way (shared byte budget, `truncated` when
+it or the result cap ends the search); `skipped.large` then counts only UTF-16 files above 10
+MiB. Binary sniffing consumes the same byte
 budget. Work limits produce a partial-result notice, including when no matches
 were found. The notice states the budgets in force and names the first unsearched
 path (the entry at which the entry budget ran out, the first directory beyond the

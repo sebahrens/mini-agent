@@ -4033,6 +4033,7 @@ fn execute_discovery(
             let mut visited = 0_usize;
             let mut truncated = false;
             let mut skipped = GrepSkipped::default();
+            let mut stream_budget = crate::agent::tools::limits::current().search_max_bytes;
             'files: for entry in &mut walker {
                 control.checkpoint().map_err(discovery_control_error)?;
                 visited += 1;
@@ -4056,7 +4057,37 @@ fn execute_discovery(
                     }
                 }
                 if entry.metadata.len() > GREP_FILE_MAX_BYTES {
-                    skipped.large = skipped.large.saturating_add(1);
+                    // Large text is streamed line by line, within one per-call byte budget
+                    // shared with the native grep tool's `search_max_bytes`.
+                    let path = discovery_output_path(&prepared.output_base, &entry.path)?;
+                    match grep_stream_large_file(
+                        entry.file,
+                        &matcher,
+                        &path,
+                        &mut stream_budget,
+                        &mut matches,
+                        &mut bytes,
+                        control,
+                    )? {
+                        GrepStreamOutcome::Searched { non_utf8 } => {
+                            if non_utf8 {
+                                skipped.non_utf8 = skipped.non_utf8.saturating_add(1);
+                            }
+                        }
+                        GrepStreamOutcome::Utf16 => {
+                            skipped.large = skipped.large.saturating_add(1);
+                        }
+                        GrepStreamOutcome::Binary => {
+                            skipped.binary = skipped.binary.saturating_add(1);
+                        }
+                        GrepStreamOutcome::Unreadable => {
+                            skipped.unreadable = skipped.unreadable.saturating_add(1);
+                        }
+                        GrepStreamOutcome::Truncated => {
+                            truncated = true;
+                            break 'files;
+                        }
+                    }
                     continue;
                 }
                 let capacity = usize::try_from(entry.metadata.len())
@@ -4127,6 +4158,93 @@ fn execute_discovery(
             })
         }
     }
+}
+
+enum GrepStreamOutcome {
+    Searched {
+        non_utf8: bool,
+    },
+    /// UTF-16 above the in-memory cap cannot be decoded without the whole file.
+    Utf16,
+    Binary,
+    Unreadable,
+    /// The result cap or the byte budget ended the search.
+    Truncated,
+}
+
+/// Search a file above `GREP_FILE_MAX_BYTES` line by line with bounded memory (one line clipped
+/// at `STREAM_MAX_LINE_BYTES`), charging bytes to `budget` and appending to `matches`.
+fn grep_stream_large_file(
+    mut file: std::fs::File,
+    matcher: &regex::Regex,
+    path: &str,
+    budget: &mut u64,
+    matches: &mut Vec<GrepMatch>,
+    bytes: &mut usize,
+    control: &ExecutablePreparationControl,
+) -> Result<GrepStreamOutcome, EffectServiceError> {
+    use std::io::Read as _;
+    let mut sniff = Vec::with_capacity(8192);
+    if (&mut file).take(8192).read_to_end(&mut sniff).is_err() {
+        return Ok(GrepStreamOutcome::Unreadable);
+    }
+    *budget = budget.saturating_sub(sniff.len() as u64);
+    if matches!(sniff.as_slice(), [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
+        return Ok(GrepStreamOutcome::Utf16);
+    }
+    if GrepTool::is_binary(&sniff) {
+        return Ok(GrepStreamOutcome::Binary);
+    }
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        std::io::Read::chain(std::io::Cursor::new(sniff), file),
+    );
+    let mut line = Vec::new();
+    let mut line_number = 0_u64;
+    let mut non_utf8 = false;
+    loop {
+        if line_number % 4096 == 0 {
+            control.checkpoint().map_err(discovery_control_error)?;
+        }
+        match crate::agent::tools::grep::read_capped_line(
+            &mut reader,
+            &mut line,
+            crate::agent::tools::grep::STREAM_MAX_LINE_BYTES,
+            budget,
+        ) {
+            Ok(crate::agent::tools::grep::LineRead::Eof) => break,
+            Ok(crate::agent::tools::grep::LineRead::Partial) => {
+                return Ok(GrepStreamOutcome::Truncated);
+            }
+            Ok(crate::agent::tools::grep::LineRead::Line) => {}
+            Err(_) => return Ok(GrepStreamOutcome::Unreadable),
+        }
+        line_number += 1;
+        let mut raw = line.as_slice();
+        raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+        raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let text = String::from_utf8_lossy(raw);
+        let Some(found) = matcher.find(&text) else {
+            continue;
+        };
+        non_utf8 |= matches!(text, std::borrow::Cow::Owned(_));
+        let shown = truncate_output_line(&text, Some(found.range()));
+        let next_bytes = discovery_json_string_upper_bound(path)
+            .saturating_add(discovery_json_string_upper_bound(&shown))
+            .saturating_add(64);
+        if matches.len() == DISCOVERY_MAX_RESULTS
+            || bytes.saturating_add(next_bytes) > DISCOVERY_MAX_RESULT_BYTES
+        {
+            return Ok(GrepStreamOutcome::Truncated);
+        }
+        *bytes += next_bytes;
+        matches.push(GrepMatch {
+            path: path.to_string(),
+            line: line_number,
+            text: shown,
+        });
+    }
+    Ok(GrepStreamOutcome::Searched { non_utf8 })
 }
 
 /// Concurrent items a batch effect runs at once.
@@ -7682,8 +7800,10 @@ mod tests {
         std::fs::write(workspace_root.join("src/latin1.txt"), b"needle caf\xe9\n").unwrap();
         std::fs::write(workspace_root.join("src/utf8.txt"), "needle ok\n").unwrap();
         std::fs::write(workspace_root.join("src/blob.bin"), b"needle\0\0").unwrap();
-        let big = std::fs::File::create(workspace_root.join("src/big.txt")).unwrap();
-        big.set_len(GREP_FILE_MAX_BYTES + 1).unwrap();
+        // Over the in-memory cap but text: streamed, with its match found.
+        let mut big_text = "filler line\n".repeat(GREP_FILE_MAX_BYTES as usize / 12 + 1);
+        big_text.push_str("needle at the end\n");
+        std::fs::write(workspace_root.join("src/big.txt"), big_text).unwrap();
         let (mut broker, grant, _owner) = bound_file_broker(&base, &workspace_root, None, "gskip");
         let result = broker
             .dispatch(
@@ -7712,13 +7832,13 @@ mod tests {
         assert!(!truncated);
         assert_eq!(
             matches.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(),
-            vec!["src/latin1.txt", "src/utf8.txt"]
+            vec!["src/big.txt", "src/latin1.txt", "src/utf8.txt"]
         );
-        assert!(matches[0].text.contains("needle caf"));
+        assert!(matches[1].text.contains("needle caf"));
         assert_eq!(
             skipped,
             GrepSkipped {
-                large: 1,
+                large: 0,
                 binary: 1,
                 non_utf8: 1,
                 unreadable: 0
