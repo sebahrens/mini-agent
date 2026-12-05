@@ -119,7 +119,15 @@ pub(crate) struct ToolResultSpillHook {
     session_id: CompactString,
     spills: Option<crate::session::ToolResultSpillStore>,
     limits: crate::session::ToolResultSpillLimits,
+    /// Characters one model turn's tool batch may deliver in total (0 = no
+    /// aggregate bound). Results past it are previewed (mini-agent-xtrwg).
+    batch_budget_chars: usize,
+    /// Characters delivered since the last model call.
+    batch_chars: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// Smallest preview a result gets once the batch budget is spent.
+const MIN_BATCH_RESULT_CHARS: usize = 4_000;
 
 impl ToolResultSpillHook {
     pub(crate) fn new(
@@ -130,7 +138,51 @@ impl ToolResultSpillHook {
             session_id: session_id.into(),
             spills,
             limits: Default::default(),
+            batch_budget_chars: 0,
+            batch_chars: Arc::default(),
         }
+    }
+
+    /// The effective spill threshold for one result once the batch budget is
+    /// accounted for, plus the preview limits to use when the budget (not the
+    /// per-result limit) is what truncates it.
+    fn apply_batch_budget(
+        &self,
+        threshold: usize,
+        result_len: usize,
+    ) -> (usize, Option<crate::session::ToolResultSpillLimits>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.batch_budget_chars == 0 {
+            return (threshold, None);
+        }
+        let used = self.batch_chars.load(Relaxed);
+        let remaining = self
+            .batch_budget_chars
+            .saturating_sub(used)
+            .max(MIN_BATCH_RESULT_CHARS);
+        let (threshold, limits) = if remaining < threshold {
+            (
+                remaining,
+                Some(crate::session::ToolResultSpillLimits {
+                    threshold: remaining,
+                    head: remaining / 5,
+                    tail: remaining * 3 / 5,
+                }),
+            )
+        } else {
+            (threshold, None)
+        };
+        self.batch_chars
+            .fetch_add(result_len.min(threshold), Relaxed);
+        (threshold, limits)
+    }
+
+    /// Bound the characters one tool batch delivers to a third of
+    /// `context_window` tokens (4 chars per token).
+    pub(crate) fn with_window_batch_budget(mut self, context_window: u64) -> Self {
+        let tokens = usize::try_from(context_window / 3).unwrap_or(usize::MAX);
+        self.batch_budget_chars = tokens.saturating_mul(4);
+        self
     }
 
     #[cfg(all(test, feature = "subagents"))]
@@ -152,6 +204,11 @@ impl ToolResultSpillHook {
 
 impl<M: CompletionModel> AgentHook<M> for ToolResultSpillHook {
     async fn on_event(&self, _ctx: &HookContext, event: StepEvent<'_, M>) -> Flow {
+        if matches!(event, StepEvent::CompletionCall { .. }) {
+            self.batch_chars
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            return Flow::cont();
+        }
         let StepEvent::ToolResult {
             tool_name,
             tool_call_id,
@@ -171,11 +228,14 @@ impl<M: CompletionModel> AgentHook<M> for ToolResultSpillHook {
         let self_bounded = crate::session::tool_result_is_self_bounded(tool_name);
         let limits = self.limits;
         let backstop = crate::agent::tools::limits::current();
-        let threshold = if self_bounded {
+        let mut threshold = if self_bounded {
             backstop.max_result_chars
         } else {
             limits.threshold
         };
+        // Aggregate bound for the batch: later results of one oversized batch
+        // get a smaller preview so the next request fits the window.
+        let (threshold, batch_limits) = self.apply_batch_budget(threshold, result.len());
         if result.len() <= threshold {
             return Flow::cont();
         }
@@ -208,7 +268,14 @@ impl<M: CompletionModel> AgentHook<M> for ToolResultSpillHook {
 
         match saved {
             Ok(Ok(spill)) => {
-                let bounded = if self_bounded {
+                let bounded = if let Some(batch) = batch_limits {
+                    crate::session::format_spilled_tool_output_with(
+                        batch,
+                        &output,
+                        output_chars,
+                        spill.path(),
+                    )
+                } else if self_bounded {
                     crate::session::format_backstopped_tool_output(
                         &output,
                         output_chars,
@@ -7853,6 +7920,36 @@ where
     }
 
     finish!(Ok(turn.response.clone()))
+}
+
+#[cfg(test)]
+mod batch_budget_tests {
+    use super::*;
+
+    #[test]
+    fn batch_aggregate_budget_spills_later_results() {
+        // Window 60k tokens -> 80k chars per batch.
+        let hook = ToolResultSpillHook::new("s", None).with_window_batch_budget(60_000);
+        let per_result = 100_000usize;
+        let mut previews = 0;
+        for _ in 0..5 {
+            let (threshold, limits) = hook.apply_batch_budget(per_result, per_result);
+            if limits.is_some() {
+                assert!(threshold < per_result);
+                previews += 1;
+            }
+        }
+        // The first result fits the whole budget (80k < 100k, so it is
+        // already previewed to the budget); every later one gets the floor.
+        assert_eq!(previews, 5);
+        let total = hook.batch_chars.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(total <= 80_000 + 4 * MIN_BATCH_RESULT_CHARS, "{total}");
+        // A new model call starts a fresh batch.
+        hook.batch_chars
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let (threshold, limits) = hook.apply_batch_budget(10_000, 10_000);
+        assert_eq!((threshold, limits), (10_000, None));
+    }
 }
 
 #[cfg(test)]

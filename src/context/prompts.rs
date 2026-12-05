@@ -494,6 +494,12 @@ pub fn ensure_global() -> anyhow::Result<()> {
     if !report.refreshed.is_empty() {
         tracing::info!(files = ?report.refreshed, "refreshed unedited bundled files");
     }
+    if !report.kept_edited.is_empty() {
+        tracing::info!(
+            files = ?report.kept_edited,
+            "kept edited or untracked copies that differ from the bundled text"
+        );
+    }
     Ok(())
 }
 
@@ -604,11 +610,83 @@ mod tests {
         let merged = merge_sources(user, Vec::new());
         assert_eq!(merged["autoconfig"].source, PromptSource::Embedded);
         assert_eq!(merged["plan"].source, PromptSource::User);
-        // Same version again: nothing is scanned or rewritten.
+        // Second call: nothing left to refresh.
+        let again = crate::context::sync_embedded_to(&EMBEDDED, &dir).unwrap();
+        assert!(again.refreshed.is_empty());
+    }
+
+    fn lfbie_seed(dir: &PathBuf, disk: &str, recorded: &str) {
+        write_prompt(dir, "ask", disk);
+        let manifest = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "files": { "ask.md": sha(recorded) }
+        });
+        std::fs::write(dir.join(".bundled-manifest"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn lfbie_refreshes_unedited_copy_when_bundled_text_changes_at_same_version() {
+        let td = TestDir::new();
+        let dir = td.global_dir();
+        lfbie_seed(&dir, "old", "old");
+        let report = crate::context::sync_embedded_to(&EMBEDDED, &dir).unwrap();
+        assert_eq!(report.refreshed, ["ask.md"]);
+        let bundled = EMBEDDED
+            .get_file("ask.md")
+            .unwrap()
+            .contents_utf8()
+            .unwrap();
         assert_eq!(
-            crate::context::sync_embedded_to(&EMBEDDED, &dir).unwrap(),
-            crate::context::SyncReport::default()
+            std::fs::read_to_string(dir.join("ask.md")).unwrap(),
+            bundled
         );
+        let text = std::fs::read_to_string(dir.join(".bundled-manifest")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["files"]["ask.md"], sha(bundled));
+    }
+
+    #[test]
+    fn lfbie_same_version_edited_copy_is_kept_and_reported() {
+        let td = TestDir::new();
+        let dir = td.global_dir();
+        lfbie_seed(&dir, "user edit", "old");
+        let report = crate::context::sync_embedded_to(&EMBEDDED, &dir).unwrap();
+        assert_eq!(report.kept_edited, ["ask.md"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ask.md")).unwrap(),
+            "user edit"
+        );
+    }
+
+    #[test]
+    fn lfbie_second_call_is_a_no_op_and_does_not_rewrite_manifest() {
+        let td = TestDir::new();
+        let dir = td.global_dir();
+        lfbie_seed(&dir, "old", "old");
+        crate::context::sync_embedded_to(&EMBEDDED, &dir).unwrap();
+        let path = dir.join(".bundled-manifest");
+        let before = std::fs::read_to_string(&path).unwrap();
+        // Sentinel: a rewrite would normalise this padding away.
+        std::fs::write(&path, format!("{before}\n\n")).unwrap();
+        let report = crate::context::sync_embedded_to(&EMBEDDED, &dir).unwrap();
+        assert!(report.refreshed.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{before}\n\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lfbie_readonly_dir_does_not_fail_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = TestDir::new();
+        let dir = td.global_dir();
+        lfbie_seed(&dir, "old", "old");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = crate::context::sync_embedded_to(&EMBEDDED, &dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_ok());
     }
 
     #[test]

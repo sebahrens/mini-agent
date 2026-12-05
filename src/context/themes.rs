@@ -42,6 +42,12 @@ pub fn ensure_global() -> anyhow::Result<()> {
     if !report.refreshed.is_empty() {
         tracing::info!(files = ?report.refreshed, "refreshed unedited bundled files");
     }
+    if !report.kept_edited.is_empty() {
+        tracing::info!(
+            files = ?report.kept_edited,
+            "kept edited or untracked copies that differ from the bundled text"
+        );
+    }
     Ok(())
 }
 

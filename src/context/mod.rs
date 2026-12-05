@@ -254,18 +254,20 @@ pub(crate) struct SyncReport {
     pub kept_edited: Vec<String>,
 }
 
-/// Brings an installed copy of `embedded` in `dest` up to date, once per
-/// version. Files whose on-disk hash still equals the recorded install hash
+/// Brings an installed copy of `embedded` in `dest` up to date whenever the
+/// bundled content differs from the installed copy (independent of the crate
+/// version). Files whose on-disk hash still equals the recorded install hash
 /// were never edited and are replaced silently; edited files and files from
 /// before the manifest existed are kept. Missing files stay missing (the
-/// bundled layer still serves them). A no-op when the manifest already
-/// carries the running version.
+/// bundled layer still serves them). The manifest is rewritten only when its
+/// version or recorded hashes change, and a failed write is a warning, not an
+/// error (the config dir may be read-only).
 pub(crate) fn sync_embedded_to(embedded: &Dir, dest: &Path) -> anyhow::Result<SyncReport> {
     let version = env!("CARGO_PKG_VERSION");
     let manifest = read_bundled_manifest(dest);
-    if manifest.as_ref().is_some_and(|m| m.version == version) {
-        return Ok(SyncReport::default());
-    }
+    let previous = manifest
+        .as_ref()
+        .map(|m| (m.version.clone(), m.files.clone()));
     let recorded = manifest.map(|m| m.files).unwrap_or_default();
     let mut report = SyncReport::default();
     let mut files = std::collections::BTreeMap::new();
@@ -284,7 +286,11 @@ pub(crate) fn sync_embedded_to(embedded: &Dir, dest: &Path) -> anyhow::Result<Sy
         if disk == bundled {
             files.insert(name.to_string(), bundled);
         } else if recorded.get(name) == Some(&disk) {
-            std::fs::write(dest.join(name), content)?;
+            if let Err(error) = std::fs::write(dest.join(name), content) {
+                tracing::warn!(file = name, %error, "could not refresh bundled file");
+                files.insert(name.to_string(), disk);
+                continue;
+            }
             files.insert(name.to_string(), bundled);
             report.refreshed.push(name.to_string());
         } else {
@@ -296,7 +302,11 @@ pub(crate) fn sync_embedded_to(embedded: &Dir, dest: &Path) -> anyhow::Result<Sy
     }
     report.refreshed.sort();
     report.kept_edited.sort();
-    write_bundled_manifest(dest, version, &files)?;
+    if previous.as_ref() != Some(&(version.to_string(), files.clone())) {
+        if let Err(error) = write_bundled_manifest(dest, version, &files) {
+            tracing::warn!(%error, "could not record bundled install manifest");
+        }
+    }
     Ok(report)
 }
 
@@ -309,10 +319,13 @@ fn write_bundled_manifest(
         version: version.to_string(),
         files: files.clone(),
     };
-    std::fs::write(
-        dest.join(BUNDLED_MANIFEST),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    let target = dest.join(BUNDLED_MANIFEST);
+    let temp = dest.join(format!("{BUNDLED_MANIFEST}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, serde_json::to_string_pretty(&manifest)?)?;
+    if let Err(error) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.into());
+    }
     Ok(())
 }
 

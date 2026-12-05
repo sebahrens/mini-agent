@@ -1261,7 +1261,17 @@ pub(crate) async fn compact_headless_session(
         }
     };
 
-    let happened = compacted.is_some();
+    // Compaction never touches the protected recent tail: when one tool batch
+    // alone exceeds the window, shrink its largest results to previews so the
+    // next request fits (mini-agent-xtrwg).
+    let shrunk = shrink_oversized_recent_tool_results(
+        session,
+        cfg,
+        pending_tokens,
+        #[cfg(feature = "memory")]
+        memory,
+    );
+    let happened = compacted.is_some() || shrunk > 0;
     if let Some(compacted) = &compacted {
         // The auto-compacting line announced the work; say what it did so a
         // script log shows the run was compacted (mini-agent-sskdu.243).
@@ -1285,6 +1295,73 @@ pub(crate) async fn compact_headless_session(
             .unwrap_or_default(),
         happened,
     ))
+}
+
+/// Token budget the live context must fit in before a request:
+/// window minus reserve minus the pending prompt.
+fn headless_fit_budget(
+    session: &Session,
+    cfg: &Config,
+    pending_tokens: u64,
+    #[cfg(feature = "memory")] memory: Option<&str>,
+) -> u64 {
+    let quick_models = config::quick_models_map(cfg);
+    let configured_reserve =
+        cfg.resolve_reserve_tokens(&session.model, quick_models, session.context_window);
+    #[cfg(feature = "memory")]
+    let reserve =
+        crate::extras::memory::effective_session_reserve(configured_reserve, memory, session);
+    #[cfg(not(feature = "memory"))]
+    let reserve = configured_reserve;
+    session
+        .context_window
+        .saturating_sub(reserve)
+        .saturating_sub(pending_tokens)
+}
+
+/// Whether the live context (tool results never pruned) cannot fit the window.
+fn headless_tail_exceeds_window(
+    session: &Session,
+    cfg: &Config,
+    pending_tokens: u64,
+    #[cfg(feature = "memory")] memory: Option<&str>,
+) -> bool {
+    cfg.resolve_compact_enabled()
+        && session.cold_context_tokens_after_tool_result_pruning(usize::MAX)
+            > headless_fit_budget(
+                session,
+                cfg,
+                pending_tokens,
+                #[cfg(feature = "memory")]
+                memory,
+            )
+}
+
+/// Shrink the largest recent tool results until the context fits; returns the
+/// estimated tokens freed.
+fn shrink_oversized_recent_tool_results(
+    session: &mut Session,
+    cfg: &Config,
+    pending_tokens: u64,
+    #[cfg(feature = "memory")] memory: Option<&str>,
+) -> u64 {
+    if !cfg.resolve_compact_enabled() {
+        return 0;
+    }
+    let budget = headless_fit_budget(
+        session,
+        cfg,
+        pending_tokens,
+        #[cfg(feature = "memory")]
+        memory,
+    );
+    let freed = session.shrink_recent_tool_results_to_fit(budget);
+    if freed > 0 {
+        eprintln!(
+            "shrank oversized recent tool results to previews (freed ~{freed} tokens); full output is saved on disk"
+        );
+    }
+    freed
 }
 
 /// A cache-reusing summarizer for headless compaction: takes the converted
@@ -5049,6 +5126,13 @@ async fn relieve_native_headless_segment(
         true,
     )
     .is_none()
+        && !headless_tail_exceeds_window(
+            session,
+            cfg,
+            pending_tokens,
+            #[cfg(feature = "memory")]
+            memory.as_deref(),
+        )
     {
         return Ok(NativeRelief::NothingToCompact);
     }

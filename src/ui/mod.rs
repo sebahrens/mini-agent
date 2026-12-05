@@ -2362,7 +2362,28 @@ async fn compact_and_respawn(
     })?;
     // No old prefix is a legitimate no-op, not a successful relief. Continue
     // this prompt without repeatedly stopping at the same irreducible batch.
-    run.mid_turn_compaction_disabled = ui.session.compaction_count() == compactions_before;
+    // Compaction cannot touch the protected recent tail: when one tool batch
+    // alone exceeds the window, shrink its largest results to previews
+    // (mini-agent-xtrwg).
+    let window = ui.session.context_window;
+    let reserve = ui.cfg.resolve_reserve_tokens(
+        &ui.session.model,
+        crate::config::quick_models_map(ui.cfg),
+        window,
+    );
+    let shrunk = ui
+        .session
+        .shrink_recent_tool_results_to_fit(window.saturating_sub(reserve));
+    if shrunk > 0 {
+        renderer.write_line(
+            &format!(
+                "shrank oversized recent tool results to previews (freed ~{shrunk} tokens); full output is saved on disk"
+            ),
+            Color::DarkGrey,
+        )?;
+    }
+    run.mid_turn_compaction_disabled =
+        ui.session.compaction_count() == compactions_before && shrunk == 0;
 
     // 4. Respawn on the compacted history with the continuation prompt.
     crate::startup::heap_future(|| ensure_agent(&mut run.agent, ui, slash.reasoning_enabled)).await;

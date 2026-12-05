@@ -2377,8 +2377,14 @@ fn spill_hook(
     session_id: &str,
     spills: Option<crate::session::ToolResultSpillStore>,
 ) -> crate::agent::runner::ToolResultSpillHook {
+    let window = cfg.resolve_context_window(
+        &cli.resolve_provider(cfg),
+        &cli.resolve_model(cfg),
+        crate::config::quick_models_map(cfg),
+    );
     crate::agent::runner::ToolResultSpillHook::new(session_id, spills)
         .with_limits(configured_spill_limits(cli, cfg))
+        .with_window_batch_budget(window)
 }
 
 /// Builds the isolated `/btw` agent: a lightweight read-only Q&A helper with the
