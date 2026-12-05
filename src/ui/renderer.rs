@@ -1637,6 +1637,11 @@ impl Renderer {
         });
     }
 
+    /// Drop the current transient notice (it stays in `/notices`).
+    pub(crate) fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     /// The recent statusline notices, oldest first.
     pub(crate) fn recent_notices(&self) -> Vec<String> {
         self.notice_log.iter().map(|n| n.to_string()).collect()

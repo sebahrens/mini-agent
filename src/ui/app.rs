@@ -1,3 +1,5 @@
+#[path = "chord_app.rs"]
+mod chord_app;
 #[path = "cron_app.rs"]
 mod cron_app;
 #[path = "job_wake_app.rs"]
@@ -889,6 +891,8 @@ pub(crate) struct App<'a> {
     /// One Ctrl-C cancels or clears and arms exit; only the next consecutive
     /// Ctrl-C exits the interactive process.
     ctrl_c_exit_armed: bool,
+    /// First key of a two-key chord awaiting its second key.
+    pending_chord: Option<(KeyEvent, std::time::Instant)>,
     /// SessionStart hook work deferred past the first frame (see
     /// [`App::finish_startup_work`]).
     session_start_task: Option<SessionStartTask>,
@@ -1545,6 +1549,7 @@ impl<'a> App<'a> {
             mcp_admin: None,
             model_cache_generation: crate::ui::slash::model_cache_generation(),
             ctrl_c_exit_armed: false,
+            pending_chord: None,
             session_start_task,
             skill_commands,
             update_notice,
@@ -3009,6 +3014,11 @@ impl<'a> App<'a> {
         {
             self.cycle_permission_mode()?;
             self.refresh()?;
+            return Ok(ControlFlow::Continue(()));
+        }
+        if let UserEvent::Key(key) = &ev
+            && matches!(self.chord_event(*key)?, chord_app::ChordOutcome::Consumed)
+        {
             return Ok(ControlFlow::Continue(()));
         }
         if self.handle_permission_event(&ev).await? {
@@ -4798,6 +4808,11 @@ impl<'a> App<'a> {
             && scheduled.as_deref() != Some(text.as_str())
         {
             self.restore_interrupted_prompt(&text);
+            self.input.mark_restored_draft();
+            self.renderer.write_line(
+                "interrupted; prompt restored - type to replace it, Enter to resend",
+                C_TOOL,
+            )?;
         }
         if let Some(selection) = self.chain.dot_prompt_restore.take() {
             self.ui.context.restore_selection(selection);
