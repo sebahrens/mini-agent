@@ -101,6 +101,9 @@ const FILE_DESCRIPTOR_LIMIT: libc::rlim_t = 64;
 const FILE_SIZE_LIMIT: libc::rlim_t = 1024 * 1024;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 const SWEEP_CONTENTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a one-time image prepare waits for another session to release the publication root
+/// lock before the contained worker is reported unavailable.
+const ROOT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_GUARDIAN_PROFILE_BYTES: usize = 4 * 1024;
 const MAX_GUARDIAN_PATH_BYTES: usize = 4 * 1024;
 const MAX_GUARDIAN_WORKER_ARGUMENTS: usize = 16;
@@ -4296,8 +4299,15 @@ mod one_time_image {
     }
 
     impl<'a> RootPublicationLock<'a> {
+        /// Waits for another session's prepare or sweep to release the shared root lock, with a
+        /// bounded timeout. Still fail-closed: after the deadline the caller reports the
+        /// worker unavailable. No other lock is held while waiting.
         fn acquire(root: &'a std::fs::File) -> io::Result<Self> {
-            lock_exclusive_nonblocking(root)?;
+            Self::acquire_until(root, Instant::now() + ROOT_LOCK_WAIT_TIMEOUT)
+        }
+
+        fn acquire_until(root: &'a std::fs::File, deadline: Instant) -> io::Result<Self> {
+            super::retry_busy_sweep(deadline, || lock_exclusive_nonblocking(root))?;
             Ok(Self { root })
         }
     }
@@ -5002,6 +5012,53 @@ mod one_time_image {
         use super::*;
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+        #[test]
+        fn root_publication_lock_waits_for_a_released_holder() {
+            let dir = std::env::temp_dir().join(format!(
+                "mini-agent-root-lock-wait-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let holder = open_directory(&dir).unwrap();
+            let waiter = open_directory(&dir).unwrap();
+            lock_exclusive_nonblocking(&holder).unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                unlock_file(&holder).unwrap();
+                holder
+            });
+            let lock = RootPublicationLock::acquire_until(
+                &waiter,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("lock is acquired once the holder releases it");
+            drop(lock);
+            drop(release.join().unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn root_publication_lock_times_out_when_held() {
+            let dir = std::env::temp_dir().join(format!(
+                "mini-agent-root-lock-timeout-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let holder = open_directory(&dir).unwrap();
+            let waiter = open_directory(&dir).unwrap();
+            lock_exclusive_nonblocking(&holder).unwrap();
+            let error = RootPublicationLock::acquire_until(
+                &waiter,
+                Instant::now() + Duration::from_millis(50),
+            )
+            .err()
+            .expect("a held lock times out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(error.to_string().contains("remained busy"), "{error}");
+            drop(holder);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         struct TestRoot {
             path: PathBuf,

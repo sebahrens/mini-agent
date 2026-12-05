@@ -920,6 +920,15 @@ the child and protocol pipes to the supervisor, so no bootstrap challenge, authe
 request, or brokered effect can precede proof completion. Ready-time descriptor revalidation,
 rehashing and unlink remain unchanged.
 
+**Concurrent preflights (`mini-agent-c4afh`; amendment 2026-12-05).** Parallel sessions share one
+per-user publication root. The one-time image prepare waits for the root publication lock with a
+bounded timeout (10 s, 5 ms polling, no other lock held) and then fails closed with a
+`TimedOut` "publication root remained busy" error instead of failing on the first busy attempt.
+The stale sweep treats a candidate that disappears between the root listing and its open or
+unlink (`NotFound`, removed by a guardian or another sweep) as already cleaned and counts it
+as vanished; every identity, ACL, mode, close-on-exec and unrecognized-entry check stays
+fail-closed.
+
 **Persistent source-digest expectation (`mini-agent-i7ro6.5`; amendment 2026-10-15).**
 The single versioned digest record is at most 4 KiB in the existing private application-data
 publication root. All reads and writes use that retained directory descriptor and its existing

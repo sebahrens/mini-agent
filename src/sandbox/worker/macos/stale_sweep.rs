@@ -79,6 +79,8 @@ struct SweepSummary {
     removed: usize,
     skipped_live: usize,
     skipped_young: usize,
+    /// Candidates another session removed between the root listing and our open or unlink.
+    vanished: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,6 +138,8 @@ enum CandidatePlan {
     Remove(StaleCandidate),
     Live,
     Young,
+    /// The candidate disappeared (a guardian or another sweep cleaned it) after it was listed.
+    Gone,
 }
 
 #[derive(Debug)]
@@ -520,7 +524,22 @@ fn metadata_is_stale(metadata: &[&std::fs::Metadata], policy: SweepPolicy) -> io
         .is_ok_and(|age| age >= policy.min_age))
 }
 
+/// A candidate that vanishes between the root listing and our open is already cleaned, not an
+/// error. Only `NotFound` is tolerated; every identity, ACL, mode and entry check still fails
+/// closed.
 fn preflight_candidate(
+    root: &std::fs::File,
+    root_path: &Path,
+    name: String,
+    policy: SweepPolicy,
+) -> io::Result<CandidatePlan> {
+    match preflight_candidate_inner(root, root_path, name, policy) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(CandidatePlan::Gone),
+        other => other,
+    }
+}
+
+fn preflight_candidate_inner(
     root: &std::fs::File,
     root_path: &Path,
     name: String,
@@ -664,7 +683,27 @@ fn preflight_candidate(
     }))
 }
 
+/// Returns `Ok(true)` when this call removed the candidate and `Ok(false)` when it had already
+/// been removed by another session (`NotFound` on the validated entry).
 fn remove_candidate<F>(
+    root: &std::fs::File,
+    candidate: StaleCandidate,
+    hook: &mut F,
+) -> io::Result<bool>
+where
+    F: FnMut(SweepFaultStage, &Path) -> io::Result<()>,
+{
+    match remove_candidate_inner(root, candidate, hook) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            root.sync_all()?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_candidate_inner<F>(
     root: &std::fs::File,
     mut candidate: StaleCandidate,
     hook: &mut F,
@@ -832,9 +871,13 @@ where
         match plan {
             CandidatePlan::Live => summary.skipped_live += 1,
             CandidatePlan::Young => summary.skipped_young += 1,
+            CandidatePlan::Gone => summary.vanished += 1,
             CandidatePlan::Remove(candidate) => {
-                remove_candidate(root, candidate, &mut hook)?;
-                summary.removed += 1;
+                if remove_candidate(root, candidate, &mut hook)? {
+                    summary.removed += 1;
+                } else {
+                    summary.vanished += 1;
+                }
             }
         }
     }
@@ -1111,6 +1154,41 @@ mod tests {
             std::fs::read(candidate.join("original-image")).unwrap(),
             b"partial worker image"
         );
+    }
+
+    #[test]
+    fn candidate_removed_before_unlink_is_not_an_error() {
+        let root = TestRoot::new();
+        let candidate = root.candidate(FixtureState::Image(0o500));
+        let mut removed_by_other = false;
+        let outcome =
+            sweep_stale_publications_with_hook(&root.path, root.old_policy(), |stage, _| {
+                if stage == SweepFaultStage::BeforeImageUnlink && !removed_by_other {
+                    removed_by_other = true;
+                    std::fs::remove_dir_all(&candidate)?;
+                }
+                Ok(())
+            })
+            .expect("a concurrently removed candidate is already cleaned");
+        let summary = completed(outcome);
+        assert_eq!(summary.removed, 0);
+        assert_eq!(summary.vanished, 1);
+        assert!(!candidate.exists());
+    }
+
+    #[test]
+    fn candidate_removed_between_listing_and_preflight_is_skipped() {
+        let root = TestRoot::new();
+        let gone = root.candidate(FixtureState::LeaseOnly);
+        let kept = root.candidate(FixtureState::Empty);
+        let root_file = open_directory(&root.path).unwrap();
+        let name = gone.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let plan = preflight_candidate(&root_file, &root.path, name, root.old_policy()).unwrap();
+        assert!(matches!(plan, CandidatePlan::Gone));
+        let summary = completed(sweep_stale_publications(&root.path, root.old_policy()).unwrap());
+        assert_eq!(summary.removed, 1);
+        assert!(!kept.exists());
     }
 
     #[test]
