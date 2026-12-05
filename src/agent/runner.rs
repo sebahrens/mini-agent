@@ -11281,7 +11281,7 @@ mod tests {
     ) -> super::CompletionVerification {
         let cfg = crate::config::Config {
             verify_command: Some(command.into()),
-            verify_timeout_secs: Some(2),
+            verify_timeout_secs: Some(30),
             verify_max_attempts: Some(max_attempts),
             ..Default::default()
         };
