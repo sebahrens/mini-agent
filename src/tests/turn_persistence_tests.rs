@@ -449,7 +449,8 @@ fn context_notices_are_marked_user_messages_live_and_on_replay() {
         panic!("text expected")
     };
     assert!(crate::agent::input::is_host_context_message(&text.text));
-    assert!(text.text.ends_with(&job));
+    assert!(text.text.contains(&job));
+    assert!(text.text.ends_with("is not part of the notice.]"));
 
     let mut stored = session();
     stored.add_message(MessageRole::System, &job);

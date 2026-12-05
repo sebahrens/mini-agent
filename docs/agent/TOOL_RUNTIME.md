@@ -1217,11 +1217,21 @@ again after it. After three identical failures the call is also allowed again on
 poll has run or eight other tool results have followed, so a call that depends on time (a port
 opening, a CI run, a lock) is not blocked for the rest of the turn.
 
+### Oversized tool batches (context relief)
+
+- Compaction never rewrites the protected recent tail, so a single tool batch larger than the window used
+  to survive relief unchanged. Two bounds now apply. Prevention: the spill hook tracks the characters
+  delivered since the last model call and, once a batch has used a third of the window (4 characters per
+  token), previews later results down to a smaller head/tail with the usual spill path. Relief:
+  after compaction (headless, interactive mid-turn relief and ACP), `Session::shrink_recent_tool_results_to_fit`
+  replaces the largest live image-free tool results with a head/tail preview plus a spill path until the
+  context fits window minus reserve; call/result pairing is unchanged and a notice reports the freed tokens.
+
 ### Host messages, interrupts and live rows
 
 - Host context (memory snapshot, `UserPromptSubmit` hook context, background job and task notices) is
   delivered as a user-role message whose text starts `[Host: context notice; not written by the user]`,
-  never as an assistant message. Stored System rows keep the raw notice; replay (`convert_history`) wraps
+  never as an assistant message. The text ends with a closing line (`[Host: end of context notice. The user's message follows separately ...]`) so providers that merge consecutive user turns cannot read the real prompt as part of the notice; strip_host_marker removes it (and tolerates its absence in old sessions). Stored System rows keep the raw notice; replay (`convert_history`) wraps
   rows that look like context notices the same way, and the memory-snapshot dedupe reads both the marked
   user form and the older assistant form. Continuation instructions (empty response, retry, Stop hook,
   verification) use the same `[Host: ...]` marker and are stored as System rows by both frontends.

@@ -2483,3 +2483,59 @@ fn memory_tool_schemas_declare_closed_sets_and_one_decision_rule() {
     let description = rig::tool::Tool::description(&MemoryWrite::new(None, None));
     assert!(!description.contains("Prefer long_term"));
 }
+
+#[tokio::test]
+async fn memory_edit_long_term_refuses_destructive_replace_without_approval() {
+    use rig::tool::Tool;
+    let owner = crate::tests::OwnedTestDirectory::new("ukzbu-destructive");
+    let _env = memory62_environment(&owner);
+    let m = Mem::open();
+    fs::create_dir_all(m.memory_md().parent().unwrap()).unwrap();
+    fs::write(m.memory_md(), "- code word ZEBRA-41\n").unwrap();
+    let tool = crate::extras::memory::MemoryEdit::new(None, None);
+    let err = tool
+        .call(crate::extras::memory::MemoryEditArgs {
+            target: "long_term".into(),
+            name: None,
+            old_str: Some("- code word ZEBRA-41".into()),
+            new_str: "- code word PLUM".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("memory_write"), "{err}");
+    assert_eq!(
+        fs::read_to_string(m.memory_md()).unwrap(),
+        "- code word ZEBRA-41\n"
+    );
+}
+
+#[tokio::test]
+async fn memory_edit_long_term_allows_append_style_edit() {
+    use rig::tool::Tool;
+    let owner = crate::tests::OwnedTestDirectory::new("ukzbu-append");
+    let _env = memory62_environment(&owner);
+    let m = Mem::open();
+    fs::create_dir_all(m.memory_md().parent().unwrap()).unwrap();
+    fs::write(m.memory_md(), "- code word ZEBRA-41\n").unwrap();
+    let tool = crate::extras::memory::MemoryEdit::new(None, None);
+    tool.call(crate::extras::memory::MemoryEditArgs {
+        target: "long_term".into(),
+        name: None,
+        old_str: Some("- code word ZEBRA-41".into()),
+        new_str: "- code word ZEBRA-41\n- code word PLUM".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(m.memory_md()).unwrap(),
+        "- code word ZEBRA-41\n- code word PLUM\n"
+    );
+}
+
+#[test]
+fn memory_edit_description_states_long_term_is_global() {
+    use rig::tool::Tool;
+    let edit = crate::extras::memory::MemoryEdit::new(None, None).description();
+    let write = crate::extras::memory::MemoryWrite::new(None, None).description();
+    assert!(edit.contains("GLOBAL") && write.contains("GLOBAL"));
+}

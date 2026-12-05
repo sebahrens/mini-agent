@@ -2962,6 +2962,97 @@ impl Session {
         }
     }
 
+    /// Emergency relief for a tool batch the window cannot hold (mini-agent-xtrwg).
+    ///
+    /// Compaction never touches the protected recent tail, so one oversized
+    /// batch of individually legal results is otherwise resent unchanged.
+    /// While the cold live-context estimate exceeds `budget_tokens`, replace
+    /// the largest live image-free tool results (largest first) with a
+    /// head/tail preview and a spill path to the full text. Call/result
+    /// pairing is untouched (only the result text changes). Returns the
+    /// estimated tokens freed.
+    pub(crate) fn shrink_recent_tool_results_to_fit(&mut self, budget_tokens: u64) -> u64 {
+        const PREVIEW: ToolResultSpillLimits = ToolResultSpillLimits {
+            threshold: 0,
+            head: 3_000,
+            tail: 1_000,
+        };
+        let before = self.cold_context_tokens_after_tool_result_pruning(usize::MAX);
+        let mut current = before;
+        let (_, first_live) = self.compacted_context();
+        let mut shrunk = std::collections::BTreeSet::new();
+        let mut changed = false;
+        while current > budget_tokens {
+            let candidate = self.messages[first_live..]
+                .iter()
+                .enumerate()
+                .filter(|(offset, message)| {
+                    !shrunk.contains(&(first_live + offset))
+                        && message.role == MessageRole::ToolResult
+                        && matches!(&message.tool,
+                            Some(PersistedToolMessage::Result { images, .. }) if images.is_empty())
+                })
+                .max_by_key(|(_, message)| message.estimated_tokens)
+                .map(|(offset, message)| (first_live + offset, message.estimated_tokens));
+            let Some((index, tokens)) = candidate else {
+                break;
+            };
+            shrunk.insert(index);
+            // Nothing to gain below roughly the preview size.
+            if tokens <= Self::estimate_tokens(&"x".repeat(PREVIEW.head + PREVIEW.tail)) + 200 {
+                break;
+            }
+            let session_id = self.id.clone();
+            let message = &mut self.messages[index];
+            let Some(PersistedToolMessage::Result {
+                output,
+                artifact_path,
+                ..
+            }) = &mut message.tool
+            else {
+                continue;
+            };
+            let name = message
+                .content
+                .split_once('\n')
+                .map_or("tool", |(label, _)| label.trim_end_matches(':'))
+                .to_string();
+            let path = match artifact_path
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.exists())
+            {
+                Some(path) => path,
+                None => match storage::save_tool_output(&session_id, &name, output) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not spill a tool result for relief");
+                        continue;
+                    }
+                },
+            };
+            let chars = output.chars().count();
+            let preview = format_spilled_tool_output_with(PREVIEW, output, chars, &path);
+            *artifact_path = Some(CompactString::new(path.to_string_lossy()));
+            *output = CompactString::new(&preview);
+            let content = format!("{name}:\n{preview}");
+            let new_tokens = Self::estimate_tokens(&content);
+            message.content = CompactString::new(content);
+            message.estimated_tokens = new_tokens;
+            changed = true;
+            current = current.saturating_sub(tokens.saturating_sub(new_tokens));
+            self.total_estimated_tokens = self
+                .total_estimated_tokens
+                .saturating_sub(tokens.saturating_sub(new_tokens));
+        }
+        if !changed {
+            return 0;
+        }
+        self.reset_calibration();
+        self.mark_history_changed();
+        before.saturating_sub(self.cold_context_tokens_after_tool_result_pruning(usize::MAX))
+    }
+
     /// Estimated live-context pressure after old tool results are cleared.
     /// Provider calibration remains the best available absolute anchor; the
     /// estimator applies the per-message delta in either direction so clearing

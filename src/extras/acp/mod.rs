@@ -552,6 +552,7 @@ impl SessionHistory {
                 // (mini-agent-cbjft).
                 self.session.bytes_after_last_compaction =
                     Some(self.session.approx_persisted_bytes());
+                self.shrink_oversized_tail();
                 return Some(usage);
             }
             // A partial summarizer prefix must finish a complete User-started
@@ -623,7 +624,23 @@ impl SessionHistory {
             ));
             needs = self.needs_compaction();
         }
+        self.shrink_oversized_tail();
         Some(usage)
+    }
+    /// A protected recent batch larger than the window survives compaction;
+    /// shrink its largest results to previews (mini-agent-xtrwg).
+    fn shrink_oversized_tail(&mut self) {
+        let Some(pressure) = self.limits.token_pressure else {
+            return;
+        };
+        let freed = self
+            .session
+            .shrink_recent_tool_results_to_fit(pressure.window.saturating_sub(pressure.reserve));
+        if freed > 0 {
+            self.compaction_events.push(format!(
+                "shrank oversized recent tool results to previews (~{freed} tokens freed)"
+            ));
+        }
     }
     #[cfg(feature = "memory")]
     fn active_compaction_ref(&self) -> Option<String> {

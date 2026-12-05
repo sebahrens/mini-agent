@@ -2191,3 +2191,52 @@ fn nvnkx218_fork_copies_spill_files_and_survives_source_deletion() {
     assert!(!old.exists());
     assert!(new.exists(), "the fork's copy outlives the source");
 }
+
+// mini-agent-xtrwg: one protected tool batch larger than the window is
+// shrunk to previews with spill files instead of being resent unchanged.
+#[test]
+fn shrink_recent_tool_results_prefers_largest_and_keeps_pairs() {
+    let _env = setup_test_env();
+    let mut session = Session::new("openrouter", "test-model", 60_000, "/workspace");
+    session.add_message(MessageRole::User, "read the log five times");
+    let ids: Vec<String> = (0..5).map(|i| format!("c{i}")).collect();
+    for id in &ids {
+        session.add_tool_call_with_id(id, "read", &serde_json::json!({"path": "big.log"}));
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let size = 100_000 - i * 1_000;
+        session.add_tool_result_with_id(id, "read", &"x".repeat(size));
+    }
+    let window = 60_000u64;
+    let budget = window - 8_192;
+    assert!(session.cold_context_tokens_after_tool_result_pruning(usize::MAX) > window);
+    let freed = session.shrink_recent_tool_results_to_fit(budget);
+    assert!(freed > 0);
+    assert!(session.cold_context_tokens_after_tool_result_pruning(usize::MAX) <= budget);
+    let calls = session
+        .messages
+        .iter()
+        .filter(|m| m.role == MessageRole::ToolCall)
+        .count();
+    let results = session
+        .messages
+        .iter()
+        .filter(|m| m.role == MessageRole::ToolResult)
+        .count();
+    assert_eq!((calls, results), (5, 5));
+    let shrunk: Vec<_> = session
+        .messages
+        .iter()
+        .filter_map(|m| match &m.tool {
+            Some(crate::session::PersistedToolMessage::Result {
+                artifact_path: Some(path),
+                ..
+            }) => Some(path.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(!shrunk.is_empty());
+    assert!(shrunk.iter().all(|p| Path::new(p).exists()));
+    // Already within budget: a second call is a no-op.
+    assert_eq!(session.shrink_recent_tool_results_to_fit(budget), 0);
+}

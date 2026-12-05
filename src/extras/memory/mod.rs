@@ -2299,7 +2299,9 @@ impl Tool for MemoryWrite {
 
     fn description(&self) -> String {
         "Persist durable memory to disk. target=long_term writes curated user preferences and cross-project facts to \
-MEMORY.md (always loaded next session), one fact per line; long_term \
+MEMORY.md (always loaded next session), one fact per line. long_term is GLOBAL: shared by every project and \
+session, so never use it for task-specific or throwaway facts (use target=note or scratchpad) and never \
+overwrite it; long_term \
 appends are deduplicated (whitespace-insensitive) so a line already present is skipped. \
 target=scratchpad maintains a \
 per-project checklist (use `- [ ]` items; open ones are auto-injected, mode=overwrite to rewrite the list). \
@@ -2373,6 +2375,32 @@ impl MemoryEdit {
     }
 }
 
+/// A long_term replacement that drops text: the removed `old_str` does not
+/// survive inside `new_str` (appends and rewrites that keep it are fine).
+fn long_term_edit_is_destructive(args: &MemoryEditArgs) -> bool {
+    match args.old_str.as_deref() {
+        Some(old) => !args.new_str.contains(old),
+        None => true,
+    }
+}
+
+/// Audit-log a global MEMORY.md edit and surface it in the `-p` JSON result.
+fn record_global_memory_change(tool: &str, args: &MemoryEditArgs) {
+    let old_len = args.old_str.as_deref().map_or(0, str::len);
+    let new_len = args.new_str.len();
+    tracing::info!(
+        target: "mini_agent::audit::memory",
+        tool,
+        old_len,
+        new_len,
+        path = %Mem::open().memory_md().display(),
+        "global long-term memory edited"
+    );
+    crate::print::record_memory_change(format!(
+        "{tool}: edited long_term MEMORY.md (removed {old_len} bytes, wrote {new_len} bytes)"
+    ));
+}
+
 pub(crate) fn memory_edit_permission_key(args: &MemoryEditArgs) -> String {
     serde_json::json!({
         "action": if args.old_str.is_some() { "edit" } else { "delete" },
@@ -2390,7 +2418,9 @@ impl Tool for MemoryEdit {
 
     fn description(&self) -> String {
         "Replace a unique substring in a memory file in place. \
-target=long_term (MEMORY.md), scratchpad, daily (a day's log; pass name=YYYY-MM-DD to edit an \
+target=long_term (MEMORY.md, GLOBAL across all projects: do not edit it to record task-specific or \
+throwaway facts, and do not replace unrelated entries; append new facts with memory_write, and in \
+non-interactive runs a destructive long_term replacement is refused), scratchpad, daily (a day's log; pass name=YYYY-MM-DD to edit an \
 earlier day, defaults to today), or note (name=<stem>). old_str must \
 occur EXACTLY once in the target file, matched literally (no fuzzy matching); if it matches zero or \
 multiple times the edit fails and nothing is written, so include enough surrounding text to make it \
@@ -2430,14 +2460,27 @@ append or overwrite; use this to surgically fix or remove existing content."
         };
         let permission_key = memory_edit_permission_key(&args);
         check_perm(&self.permission, &self.ask_tx, Self::NAME, &permission_key).await?;
-        Mem::open()
+        let long_term = matches!(target, WriteTarget::LongTerm);
+        if long_term && self.ask_tx.is_none() && long_term_edit_is_destructive(&args) {
+            return Err(ToolError::Msg(
+                "refused: MEMORY.md (long_term) is global across all projects and nobody can approve a \
+destructive replacement in this non-interactive run. Append the new fact with memory_write instead, or \
+use target=note or scratchpad for task-specific facts."
+                    .into(),
+            ));
+        }
+        let result = Mem::open()
             .edit(
                 target,
                 args.name.as_deref(),
                 args.old_str.as_deref(),
                 &args.new_str,
             )
-            .map_err(|e| ToolError::Msg(e.to_string()))
+            .map_err(|e| ToolError::Msg(e.to_string()))?;
+        if long_term {
+            record_global_memory_change("memory_edit", &args);
+        }
+        Ok(result)
     }
 }
 
@@ -2691,6 +2734,18 @@ mod cache_placement_tests {
         assert!(context_notice("raw memory", &history).is_none());
         let updated = context_notice("new memory", &history).unwrap();
         assert!(updated.ends_with("new memory"));
+    }
+
+    #[test]
+    fn snapshot_with_end_marker_reconstructs_exact_memory() {
+        use rig::completion::Message;
+        let notice = context_notice("raw memory", &[]).unwrap();
+        let history = vec![Message::user(crate::agent::input::host_context_text(
+            &notice,
+        ))];
+        let (memory, _) = reconstruct_memory(&history).unwrap();
+        assert_eq!(memory, "raw memory");
+        assert!(context_notice("raw memory", &history).is_none());
     }
 
     #[test]

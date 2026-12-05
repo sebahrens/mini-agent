@@ -540,6 +540,28 @@ pub(crate) fn record_permission_denial(tool: &str, input: &str, reason: &str) {
     log.push(tool, input, reason);
 }
 
+static MEMORY_CHANGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Record a global long-term memory mutation for the `-p` JSON result
+/// (mini-agent-ukzbu). Bounded; entries are short descriptions.
+#[cfg(feature = "memory")]
+pub(crate) fn record_memory_change(description: String) {
+    let mut log = MEMORY_CHANGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if log.len() < 32 {
+        log.push(description);
+    }
+}
+
+fn take_memory_changes() -> Vec<String> {
+    std::mem::take(
+        &mut *MEMORY_CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 /// Drain the denials recorded since the last result: the entries and how many
 /// were dropped past the bound.
 fn take_permission_denials() -> (Vec<PermissionDenial>, u64) {
@@ -2613,6 +2635,10 @@ pub(crate) struct HeadlessJsonOutput {
     /// Denials past the bound that are counted but not listed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub permission_denials_truncated: bool,
+    /// Global long-term memory mutations made during the run (omitted when
+    /// none; mini-agent-ukzbu).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub memory_changes: Vec<String>,
     /// Present only when the run carried a goal, so existing output is
     /// byte-identical for every run that does not.
     #[cfg(feature = "goal")]
@@ -3085,6 +3111,7 @@ pub(crate) fn render_headless_json(
         stop_reason,
         permission_denials,
         permission_denials_truncated: omitted > 0,
+        memory_changes: take_memory_changes(),
         #[cfg(feature = "goal")]
         goal: goal.map(HeadlessGoal::from_goal),
     })

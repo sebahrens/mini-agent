@@ -177,6 +177,8 @@ total size, the bytes remaining and the `offset=N` to continue from. Page with `
 
 Replaces a unique substring in a memory file in place. `old_str` is matched literally (no fuzzy matching) and must occur exactly once in the target file; zero or multiple matches fail without writing. `new_str` replaces the match verbatim with no newline cleanup, so an empty `new_str` deletes exactly the matched text, and including the trailing newline in `old_str` deletes a whole line.
 
+`target=long_term` (`MEMORY.md`) is global across every project and session. In a non-interactive run (no one can approve, for example `-p` with `--yolo`) a destructive `long_term` replacement, one whose `new_str` does not contain `old_str`, is refused with a pointer to `memory_write` (append) or `target=note`; append-style edits that keep the matched text still work. Every `long_term` edit is audit-logged (target `mini_agent::audit::memory`) and listed in the `-p` JSON result as `memory_changes`.
+
 Omitting `old_str` deletes an entire note file (`notes/<name>.md`) from disk; this requires `target=note` with a `name`. Omitting `old_str` for `long_term`, `scratchpad`, or `daily` is rejected and changes nothing. Deleting a note that does not exist is an error.
 
 ---

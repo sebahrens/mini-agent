@@ -152,15 +152,24 @@ pub(crate) fn is_host_context_message(text: &str) -> bool {
     text.starts_with(&format!("{HOST_MESSAGE_PREFIX} {HOST_CONTEXT_KIND};"))
 }
 
+/// Closing line of every wrapped context notice. Providers that merge
+/// consecutive user messages would otherwise render the notice and the real
+/// prompt as one turn (mini-agent-28odn).
+const HOST_CONTEXT_END: &str = "\n[Host: end of context notice. The user's message follows separately and is not part of the notice.]";
+
 /// Wrap a raw context notice for delivery in a user-role message.
 pub(crate) fn host_context_text(notice: &str) -> String {
-    host_instruction(HOST_CONTEXT_KIND, notice)
+    format!(
+        "{}{HOST_CONTEXT_END}",
+        host_instruction(HOST_CONTEXT_KIND, notice)
+    )
 }
 
 /// The notice inside a host-marked message, or the text unchanged.
 pub(crate) fn strip_host_marker(text: &str) -> &str {
     if is_host_instruction(text) {
-        text.split_once('\n').map_or(text, |(_, rest)| rest)
+        let body = text.split_once('\n').map_or(text, |(_, rest)| rest);
+        body.strip_suffix(HOST_CONTEXT_END).unwrap_or(body)
     } else {
         text
     }
@@ -232,6 +241,16 @@ pub(crate) fn append_context_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_context_text_has_end_marker_and_strip_round_trips() {
+        let wrapped = host_context_text("body line\nsecond");
+        assert!(wrapped.ends_with("is not part of the notice.]"));
+        assert!(is_host_context_message(&wrapped));
+        assert_eq!(strip_host_marker(&wrapped), "body line\nsecond");
+        let legacy = host_instruction(HOST_CONTEXT_KIND, "body line\nsecond");
+        assert_eq!(strip_host_marker(&legacy), "body line\nsecond");
+    }
     #[cfg(not(feature = "multimodal"))]
     #[test]
     fn typed_user53_feature_off_detects_retained_images_without_flattening() {
