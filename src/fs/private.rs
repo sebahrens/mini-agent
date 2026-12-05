@@ -414,8 +414,18 @@ fn atomic_create_with_parent_policy(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(stage_error("create_target_inspection", error)),
     }
-    super::atomic_create_sync(path, bytes)
-        .map_err(|error| stage_error("create_publication", error))?;
+    super::atomic_create_sync(path, bytes).map_err(|error| {
+        // Losing a create race to another process shows up as a path-changed error (the target
+        // was absent at the start and present at revalidation). Report it as `AlreadyExists`,
+        // which is what it is; callers still validate the winner's file themselves.
+        if super::is_path_changed_error(&error) && std::fs::symlink_metadata(path).is_ok() {
+            return std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "private create target already exists",
+            );
+        }
+        stage_error("create_publication", error)
+    })?;
     drop(open_existing(path).map_err(|error| stage_error("create_final_revalidation", error))?);
     Ok(())
 }

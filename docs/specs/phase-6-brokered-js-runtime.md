@@ -627,6 +627,13 @@ previous-record hash. It contains no source, prompt, argument or file content, r
 environment value, credential, secret, raw filesystem path, URL user information, URL path/query,
 or command argument.
 
+Writer-slot claiming tolerates concurrent first use: when several sessions create the same new
+slot's `writer.lock` at once, the create loser accepts the winner's file only after the unchanged
+no-follow, owner and mode validation, so a planted link or foreign-owned file is still rejected.
+`PathUnavailable` is treated as transient: the open tries the next few slots, and the process-wide
+cell retries it with the same spacing and bound as `WriterLocked` instead of caching it. Durability
+and corruption failures stay final. Logs carry the `ErrorKind` but never a path.
+
 The broker owns one closed ordering for every typed operation:
 
 1. validate the worker request and parent invocation/grant identity;
@@ -912,6 +919,15 @@ kills the process group and reaps the guardian before publication cleanup. Only 
 the child and protocol pipes to the supervisor, so no bootstrap challenge, authenticated Ready,
 request, or brokered effect can precede proof completion. Ready-time descriptor revalidation,
 rehashing and unlink remain unchanged.
+
+**Concurrent preflights (`mini-agent-c4afh`; amendment 2026-12-05).** Parallel sessions share one
+per-user publication root. The one-time image prepare waits for the root publication lock with a
+bounded timeout (10 s, 5 ms polling, no other lock held) and then fails closed with a
+`TimedOut` "publication root remained busy" error instead of failing on the first busy attempt.
+The stale sweep treats a candidate that disappears between the root listing and its open or
+unlink (`NotFound`, removed by a guardian or another sweep) as already cleaned and counts it
+as vanished; every identity, ACL, mode, close-on-exec and unrecognized-entry check stays
+fail-closed.
 
 **Persistent source-digest expectation (`mini-agent-i7ro6.5`; amendment 2026-10-15).**
 The single versioned digest record is at most 4 KiB in the existing private application-data
@@ -1495,7 +1511,7 @@ bead is closed with its required regression tests, so all items are part of the 
    available on every platform and do not depend on `spawn` authority.
    `list_dir` returns at most 1,000 direct entries; `glob` and `grep` visit at most 100,000 files
    and return at most 1,000 paths or matches. Each result is also capped at 256 KiB, patterns are
-   capped at 8 KiB, grep decodes invalid UTF-8 lossily and does not search binary and over-10-MiB files but counts them (and unreadable and lossily decoded files) in `skipped: {large, binary, non_utf8, unreadable}` instead of reporting a clean miss (mini-agent-azgi7), and each matched line is truncated to
+   capped at 8 KiB, grep decodes invalid UTF-8 lossily and does not search binary files (or UTF-16 files over 10 MiB, which need the whole file in memory) but counts them (and unreadable and lossily decoded files) in `skipped: {large, binary, non_utf8, unreadable}` instead of reporting a clean miss (mini-agent-azgi7); text files over 10 MiB are streamed line by line within the shared `search_max_bytes` budget, with `truncated` set when it ends the search (mini-agent-76a8r), and each matched line is truncated to
    500 characters around the match. A `truncated` boolean reports any result, byte, or traversal
    cap. Traversal is descriptor-bound, ignores symlinks and unsafe file kinds, honors ignore files,
    and checks the shared invocation cancellation/deadline between entries and file reads.

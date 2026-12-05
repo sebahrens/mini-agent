@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
@@ -15,6 +15,8 @@ const MAX_OUTPUT_LINE_CHARS: usize = 500;
 const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: u64 = 8 * 1024;
 const MAX_MULTILINE_MATCHES: usize = 100_000;
+/// Longest single line a streamed search holds in memory; the rest of a longer line is skipped.
+pub(crate) const STREAM_MAX_LINE_BYTES: usize = 1024 * 1024;
 
 struct GrepSearchResult {
     file_count: usize,
@@ -56,7 +58,7 @@ impl SkippedFiles {
         let mut parts = Vec::new();
         if self.large > 0 {
             parts.push(format!(
-                "{} larger than the {} MiB per-file search limit",
+                "{} larger than the {} MiB per-file search limit (only multiline and UTF-16 searches need the whole file in memory)",
                 self.large,
                 MAX_SEARCH_FILE_BYTES / (1024 * 1024)
             ));
@@ -78,12 +80,17 @@ impl SkippedFiles {
     }
 
     /// Error for an explicitly named file the search could not inspect.
-    fn explicit_file_error(self, path: &Path, len: u64) -> Option<ToolError> {
+    fn explicit_file_error(self, path: &Path, len: u64, multiline: bool) -> Option<ToolError> {
         let path = path.display();
         if self.large > 0 {
+            let limit = MAX_SEARCH_FILE_BYTES / (1024 * 1024);
+            if multiline {
+                return Some(ToolError::Msg(format!(
+                    "grep did not search '{path}': it is {len} bytes, larger than the {limit} MiB per-file limit, and multiline needs the whole file in memory; retry without multiline (large text files are searched line by line)."
+                )));
+            }
             return Some(ToolError::Msg(format!(
-                "grep did not search '{path}': it is {len} bytes, larger than the {} MiB per-file search limit. Use read with offset/limit (or character_offset for long lines), or a shell command such as `grep -n` for a large file.",
-                MAX_SEARCH_FILE_BYTES / (1024 * 1024)
+                "grep did not search '{path}': it is {len} bytes, larger than the {limit} MiB per-file limit, and UTF-16 files need the whole file in memory. Use read with offset/limit, or a shell command such as `iconv` and `grep -n`."
             )));
         }
         if self.binary > 0 {
@@ -392,6 +399,55 @@ fn matched_source_lines(
     }
 }
 
+pub(crate) enum LineRead {
+    Eof,
+    /// A complete line (with its newline when present) is in the buffer.
+    Line,
+    /// The byte budget ended before the line did.
+    Partial,
+}
+
+/// Read one line into `line`, keeping at most `cap` bytes of it (the rest is consumed and
+/// dropped) and charging every consumed byte to `budget`.
+pub(crate) fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    cap: usize,
+    budget: &mut u64,
+) -> std::io::Result<LineRead> {
+    line.clear();
+    let mut consumed_any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if consumed_any {
+                LineRead::Line
+            } else {
+                LineRead::Eof
+            });
+        }
+        let allowed = (*budget).min(available.len() as u64) as usize;
+        if allowed == 0 {
+            return Ok(LineRead::Partial);
+        }
+        let chunk = &available[..allowed];
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let take = newline.map_or(chunk.len(), |index| index + 1);
+        let room = cap.saturating_sub(line.len());
+        line.extend_from_slice(&chunk[..take.min(room)]);
+        if take > room && newline.is_some() {
+            // Keep the newline so the line still ends where the file's line ends.
+            line.push(b'\n');
+        }
+        reader.consume(take);
+        *budget -= take as u64;
+        consumed_any = true;
+        if newline.is_some() {
+            return Ok(LineRead::Line);
+        }
+    }
+}
+
 /// What a grep call searches: a pinned directory tree, or one pinned regular
 /// file named explicitly as `path`.
 enum SearchTarget {
@@ -473,8 +529,11 @@ impl GrepSearch {
         }
 
         if entry.metadata.len() > MAX_SEARCH_FILE_BYTES {
-            self.skipped.large += 1;
-            return ControlFlow::Continue(());
+            if options.multiline {
+                self.skipped.large += 1;
+                return ControlFlow::Continue(());
+            }
+            return self.visit_streaming(entry, at_limit);
         }
 
         let capacity = entry.metadata.len() as usize;
@@ -633,6 +692,197 @@ impl GrepSearch {
         }
     }
 
+    /// Search a text file above the in-memory cap line by line. Memory stays bounded by one line
+    /// (clipped at `STREAM_MAX_LINE_BYTES`) plus `context` preceding lines. Bytes read count
+    /// against the call's byte budget; when it runs out the matches found so far are kept and the
+    /// search is flagged as partial.
+    fn visit_streaming(&mut self, entry: BoundFile, at_limit: bool) -> ControlFlow<()> {
+        let options = self.options;
+        let mut file = entry.file;
+        let mut sniff = Vec::with_capacity(BINARY_SNIFF_BYTES as usize);
+        let sniffed = (&mut file).take(BINARY_SNIFF_BYTES).read_to_end(&mut sniff);
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(sniff.len() as u64);
+        match sniffed {
+            Ok(_) => {}
+            Err(_) => {
+                self.skipped.unreadable += 1;
+                return ControlFlow::Continue(());
+            }
+        }
+        if matches!(sniff.as_slice(), [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
+            // Decoding UTF-16 needs the whole file.
+            self.skipped.large += 1;
+            return ControlFlow::Continue(());
+        }
+        if GrepTool::is_binary(&sniff) {
+            self.skipped.binary += 1;
+            return ControlFlow::Continue(());
+        }
+        self.file_count += 1;
+        let path_str = entry.path.to_string_lossy().to_string();
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            std::io::Cursor::new(sniff).chain(&mut file),
+        );
+
+        let context = options.context;
+        let mut ring: std::collections::VecDeque<(usize, String)> =
+            std::collections::VecDeque::with_capacity(context.min(64));
+        let mut trailing = 0_usize;
+        let mut last_shown: Option<usize> = None;
+        let mut match_count = 0_usize;
+        let mut line = Vec::new();
+        let mut line_number = 0_usize;
+        let mut file_flow = ControlFlow::Continue(());
+
+        loop {
+            if self.remaining_bytes == 0 {
+                self.work_limit_hit = true;
+                self.stop_path.get_or_insert_with(|| entry.path.clone());
+                file_flow = ControlFlow::Break(());
+                break;
+            }
+            let read = read_capped_line(
+                &mut reader,
+                &mut line,
+                STREAM_MAX_LINE_BYTES,
+                &mut self.remaining_bytes,
+            );
+            match read {
+                Ok(LineRead::Eof) => break,
+                Ok(LineRead::Partial) => {
+                    // The budget ended inside this line: it is not searched.
+                    self.work_limit_hit = true;
+                    self.stop_path.get_or_insert_with(|| entry.path.clone());
+                    file_flow = ControlFlow::Break(());
+                    break;
+                }
+                Ok(LineRead::Line) => {}
+                Err(_) => {
+                    self.skipped.unreadable += 1;
+                    break;
+                }
+            }
+            line_number += 1;
+            let mut bytes = line.as_slice();
+            bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+            let text = String::from_utf8_lossy(bytes);
+            let found = self.re.find(&text).map(|found| found.range());
+
+            if options.files_only || options.count {
+                if found.is_some() {
+                    match_count += 1;
+                    if options.files_only {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if let Some(range) = found {
+                match_count += 1;
+                if match_count == 1 {
+                    if at_limit {
+                        self.limit_hit = true;
+                        return ControlFlow::Break(());
+                    }
+                    self.files_with_matches += 1;
+                }
+                // Preceding context not yet shown, then the match itself.
+                while let Some((number, context_line)) = ring.pop_front() {
+                    if self
+                        .emit_stream_line(
+                            &path_str,
+                            number,
+                            '-',
+                            &context_line,
+                            None,
+                            &mut last_shown,
+                        )
+                        .is_break()
+                    {
+                        return ControlFlow::Break(());
+                    }
+                }
+                if self
+                    .emit_stream_line(
+                        &path_str,
+                        line_number,
+                        ':',
+                        &text,
+                        Some(range),
+                        &mut last_shown,
+                    )
+                    .is_break()
+                {
+                    return ControlFlow::Break(());
+                }
+                trailing = context;
+            } else if trailing > 0 {
+                trailing -= 1;
+                if self
+                    .emit_stream_line(&path_str, line_number, '-', &text, None, &mut last_shown)
+                    .is_break()
+                {
+                    return ControlFlow::Break(());
+                }
+            } else if context > 0 {
+                if ring.len() == context {
+                    ring.pop_front();
+                }
+                ring.push_back((line_number, text.into_owned()));
+            }
+        }
+
+        if (options.files_only || options.count) && match_count > 0 {
+            if at_limit {
+                self.limit_hit = true;
+                return ControlFlow::Break(());
+            }
+            self.files_with_matches += 1;
+            if !Self::skip_result(&mut self.seen_results, options.offset) {
+                self.results.push(if options.files_only {
+                    path_str
+                } else {
+                    format!("{path_str}:{match_count}")
+                });
+                self.emitted_results += 1;
+            }
+        }
+        file_flow
+    }
+
+    /// Emit one streamed result line, honouring `offset` and the result cap. `Break` once a line
+    /// beyond the cap proves the output truncated.
+    fn emit_stream_line(
+        &mut self,
+        path_str: &str,
+        number: usize,
+        separator: char,
+        text: &str,
+        matched: Option<Range<usize>>,
+        last_shown: &mut Option<usize>,
+    ) -> ControlFlow<()> {
+        let contiguous = *last_shown == Some(number.wrapping_sub(1));
+        *last_shown = Some(number);
+        if self.emitted_results >= self.options.max_results {
+            self.limit_hit = true;
+            return ControlFlow::Break(());
+        }
+        if Self::skip_result(&mut self.seen_results, self.options.offset) {
+            return ControlFlow::Continue(());
+        }
+        if !contiguous && !self.results.is_empty() {
+            self.results.push("--".to_string());
+        }
+        let displayed = truncate_output_line(text, matched);
+        self.results
+            .push(format!("{path_str}:{number}{separator}{displayed}"));
+        self.emitted_results += 1;
+        ControlFlow::Continue(())
+    }
+
     fn finish(
         self,
         walker_work_limit_hit: bool,
@@ -724,8 +974,12 @@ fn search_target(
                 .unwrap_or_default();
             let path = entry.path.clone();
             let len = entry.metadata.len();
+            let options = search.options;
             let _ = search.visit(entry, &include_root);
-            if let Some(error) = search.skipped.explicit_file_error(&path, len) {
+            if let Some(error) = search
+                .skipped
+                .explicit_file_error(&path, len, options.multiline)
+            {
                 return Err(error);
             }
             Ok(search.finish(false, String::new(), None))
@@ -788,7 +1042,7 @@ impl Tool for GrepTool {
     fn description(&self) -> String {
         let skip_dirs = crate::agent::tools::skip_dirs_phrase();
         format!(
-            "Search file contents using a regex pattern (Rust regex syntax). Returns at most {} result lines and truncates each displayed source line to {} characters around its match. A call may lower the configured result cap; multiline enables whole-file matching with dot matching newlines. Files larger than 10 MiB and binary files are skipped: a directory search appends a `[skipped N files not searched: ...]` line counting them, and naming such a file as `path` returns an error naming the limit instead of an empty result. A call visits at most {} directory entries, depth {} and {} MiB of file bytes; a partial result names the first unsearched path. Respects .gitignore by default (the result counts ignored entries it skipped; pass no_ignore=true to search them too). Skips VCS metadata, {skip_dirs}, naming skipped ones in a notice; pass such a directory as path to search it. `path` may name a single file to search only that file.",
+            "Search file contents using a regex pattern (Rust regex syntax). Returns at most {} result lines and truncates each displayed source line to {} characters around its match. A call may lower the configured result cap; multiline enables whole-file matching with dot matching newlines. Text files larger than 10 MiB are searched line by line within the call's byte budget (multiline and UTF-16 files above 10 MiB are skipped, as are binary files): a directory search appends a `[skipped N files not searched: ...]` line counting skipped files, and naming such a file as `path` returns an error instead of an empty result. A call visits at most {} directory entries, depth {} and {} MiB of file bytes; a partial result names the first unsearched path. Respects .gitignore by default (the result counts ignored entries it skipped; pass no_ignore=true to search them too). Skips VCS metadata, {skip_dirs}, naming skipped ones in a notice; pass such a directory as path to search it. `path` may name a single file to search only that file.",
             self.max_results,
             MAX_OUTPUT_LINE_CHARS,
             super::limits::current().search_max_entries,
@@ -2473,8 +2727,12 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(root.join("ignored.txt"), "needle ignored\n").unwrap();
         std::fs::write(root.join("binary.bin"), b"needle\0binary").unwrap();
-        let large = std::fs::File::create(root.join("large.txt")).unwrap();
-        large.set_len(MAX_SEARCH_FILE_BYTES + 1).unwrap();
+        // A text file over the old cap, with no match: streamed, not skipped.
+        std::fs::write(
+            root.join("large.txt"),
+            "filler line\n".repeat(MAX_SEARCH_FILE_BYTES as usize / 12 + 1),
+        )
+        .unwrap();
         let tool = GrepTool::new(None, None, 50).with_workspace(&root);
 
         // The walk skips the ignored file; naming it explicitly searches it.
@@ -2491,13 +2749,17 @@ mod tests {
 
         // mini-agent-u790d: an explicitly named file the search cannot
         // inspect is an error naming the limit, never "No matches found.".
-        let large = tool
+        // Large text is streamed; multiline needs the whole file.
+        let streamed = tool
             .call(grep_args("needle", Some("large.txt"), None))
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap();
+        assert_eq!(streamed, "No matches found.");
+        let mut multiline = grep_args("needle", Some("large.txt"), None);
+        multiline.multiline = true;
+        let large = tool.call(multiline).await.unwrap_err().to_string();
         assert!(
-            large.contains("larger than the 10 MiB per-file search limit"),
+            large.contains("multiline needs the whole file in memory; retry without multiline"),
             "{large}"
         );
         let binary = tool
@@ -2509,9 +2771,7 @@ mod tests {
 
         // A directory search reports what it skipped in a footer.
         assert!(
-            walked.contains(
-                "[skipped 2 files not searched: 1 larger than the 10 MiB per-file search limit, 1 binary (NUL byte in the first 8 KiB, not BOM-marked UTF-16);"
-            ),
+            walked.contains("[skipped 1 files not searched: 1 binary (NUL byte in the first 8 KiB, not BOM-marked UTF-16);"),
             "{walked}"
         );
         let none = tool
@@ -2519,7 +2779,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            none.starts_with("No matches found.\n[skipped 2 files"),
+            none.starts_with("No matches found.\n[skipped 1 files"),
             "{none}"
         );
     }
@@ -2603,6 +2863,143 @@ mod tests {
             assert!(!denied.contains("hunter2"), "{path}: {denied}");
             assert!(!denied.contains("vendored"), "{path}: {denied}");
         }
+    }
+
+    /// 200000 lines of 64 bytes (12.8 MB, above the in-memory cap) with `needle` on each of
+    /// `needle_lines` (1-based).
+    fn write_big_log(path: &Path, needle_lines: &[usize]) {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        for number in 1..=200_000_usize {
+            let tag = if needle_lines.contains(&number) {
+                "needle"
+            } else {
+                "filler"
+            };
+            writeln!(out, "{number:07} {tag} {}", "x".repeat(64 - 17)).unwrap();
+        }
+        out.flush().unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() > MAX_SEARCH_FILE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn grep_streams_single_file_over_the_old_cap() {
+        let workspace = TempDir::new("stream-big");
+        let root = workspace.path().canonicalize().unwrap();
+        write_big_log(&root.join("big.log"), &[190_000]);
+        let tool = GrepTool::new(None, None, 50).with_workspace(&root);
+
+        let output = tool
+            .call(grep_args("needle", Some("big.log"), None))
+            .await
+            .unwrap();
+        assert!(output.contains("big.log:190000:0190000 needle"), "{output}");
+        assert!(!output.contains("larger than"), "{output}");
+
+        // Directory walks stream too, and the other modes agree.
+        let mut count = grep_args("needle", None, None);
+        count.count = true;
+        let counted = tool.call(count).await.unwrap();
+        assert!(counted.contains("big.log:1"), "{counted}");
+        let mut files = grep_args("needle", None, None);
+        files.files_only = true;
+        let listed = tool.call(files).await.unwrap();
+        assert!(listed.contains("big.log"), "{listed}");
+        assert_eq!(
+            tool.call(grep_args("absent-token", Some("big.log"), None))
+                .await
+                .unwrap(),
+            "No matches found."
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_streaming_honours_context_and_max_results() {
+        let workspace = TempDir::new("stream-context");
+        let root = workspace.path().canonicalize().unwrap();
+        write_big_log(&root.join("big.log"), &[150_000, 150_002, 190_000]);
+        let tool = GrepTool::new(None, None, 50).with_workspace(&root);
+
+        let mut args = grep_args("needle", Some("big.log"), None);
+        args.context_lines = Some(1);
+        let output = tool.call(args).await.unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        let position = |needle: &str| lines.iter().position(|line| line.contains(needle));
+        for expected in [
+            "big.log:149999-",
+            "big.log:150000:",
+            "big.log:150001-",
+            "big.log:150002:",
+            "big.log:150003-",
+            "big.log:189999-",
+            "big.log:190000:",
+            "big.log:190001-",
+        ] {
+            assert!(position(expected).is_some(), "{expected} in {output}");
+        }
+        // Overlapping context windows merge; distant ones are separated.
+        assert_eq!(
+            lines.iter().filter(|line| **line == "--").count(),
+            1,
+            "{output}"
+        );
+        assert!(position("big.log:150003-") < position("--"));
+
+        let mut capped = grep_args("needle", Some("big.log"), None);
+        capped.max_results = Some(2);
+        let truncated = tool.call(capped).await.unwrap();
+        assert!(truncated.contains("150000:"), "{truncated}");
+        assert!(truncated.contains("150002:"), "{truncated}");
+        assert!(!truncated.contains("190000:"), "{truncated}");
+        assert!(truncated.contains("[truncated after 2"), "{truncated}");
+
+        let mut paged = grep_args("needle", Some("big.log"), None);
+        paged.offset = Some(2);
+        let rest = tool.call(paged).await.unwrap();
+        assert!(
+            rest.contains("190000:") && !rest.contains("150000:"),
+            "{rest}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_large_file_multiline_is_refused_with_explanation() {
+        let workspace = TempDir::new("stream-multiline");
+        let root = workspace.path().canonicalize().unwrap();
+        write_big_log(&root.join("big.log"), &[10]);
+        let tool = GrepTool::new(None, None, 50).with_workspace(&root);
+        let mut args = grep_args("needle", Some("big.log"), None);
+        args.multiline = true;
+        let error = tool.call(args).await.unwrap_err().to_string();
+        assert!(
+            error.contains("multiline needs the whole file in memory; retry without multiline"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn grep_large_file_respects_search_max_bytes() {
+        let workspace = TempDir::new("stream-budget");
+        let root = workspace.path().canonicalize().unwrap();
+        let path = root.join("big.log");
+        write_big_log(&path, &[100, 190_000]);
+        let options = GrepSearchOptions {
+            max_results: 50,
+            offset: 0,
+            context: 0,
+            files_only: false,
+            count: false,
+            multiline: false,
+        };
+        let mut search = GrepSearch::new(Regex::new("needle").unwrap(), None, options);
+        search.remaining_bytes = 1024 * 1024;
+        let entry = bound_regular_file(&path, std::fs::File::open(&path).unwrap()).unwrap();
+        assert!(search.visit(entry, &root).is_break());
+        assert!(search.work_limit_hit);
+        assert_eq!(search.stop_path.as_deref(), Some(path.as_path()));
+        // The prefix that fit in the budget is searched; nothing past it is.
+        assert!(search.results.iter().any(|line| line.contains(":100:")));
+        assert!(!search.results.iter().any(|line| line.contains(":190000:")));
     }
 }
 

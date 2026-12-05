@@ -723,7 +723,14 @@ async fn test_timeout() {
         .await
         .expect("timeout call failed");
 
-    assert_eq!(result, "JS error: execution timed out (30s limit exceeded)");
+    // The stage suffix is present when the worker returns its diagnostic with the timeout and
+    // absent when the parent deadline fires first; both are the same closed outcome.
+    assert!(
+        result == "JS error: execution timed out (30s limit exceeded)"
+            || result
+                == "JS error: execution timed out (30s limit exceeded) (stage: evaluation; script: model)",
+        "unexpected timeout rendering: {result}"
+    );
 }
 
 #[tokio::test]
