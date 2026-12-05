@@ -182,7 +182,7 @@ revokes the invocation, recycles the complete worker boundary, and never automat
 | Platform | Status |
 |----------|--------|
 | Linux | Enforced only after the real trusted empty-root `bwrap`/namespace/rlimit/seccomp preflight succeeds; otherwise unavailable. |
-| macOS | Available only on validated macOS 26 hosts with typed `DeprecatedBestEffort` assurance after the one-time-image Seatbelt and guardian live preflight succeeds. Other majors, including macOS 15, remain unavailable. |
+| macOS | Available only on validated macOS 26 and 27 hosts with typed `DeprecatedBestEffort` assurance after the one-time-image Seatbelt and guardian live preflight succeeds. Other majors, including macOS 15, remain unavailable. |
 | Windows | A process-wide cached minimal production attestation observes the LPAC/token shape, exact protocol handles, selected Job/mitigation state, closed protocol probe, fresh runtime, and clean shutdown. The hosted full canary records ambient-denial and install-location observations only for its reference runner, not every host's ACL visibility. Model-authored `spawn` uses the separately attested general AppContainer backend; learned-skill spawn remains disabled without immutable executable snapshots. |
 
 The Windows OS creation call itself is not cancellable. It runs on one owned helper thread behind a

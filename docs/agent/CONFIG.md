@@ -1027,7 +1027,7 @@ JavaScript worker containment is a runtime prerequisite, not a user-selected san
 as `not probed`, without attesting containment, starting a worker, or advertising worker capabilities.
 Actual agent startup evaluates worker availability separately from the general subprocess backend.
 Linux becomes available only after the real empty-root `bwrap` preflight;
-validated macOS 26 hosts require the one-time-image Seatbelt denial and guardian lifecycle
+validated macOS 26 and 27 hosts require the one-time-image Seatbelt denial and guardian lifecycle
 preflight and report typed `DeprecatedBestEffort` assurance; Windows requires a cached minimal
 LPAC/Job production attestation. Other macOS majors remain unavailable. No unavailable worker
 backend falls back to in-parent or uncontained JavaScript.

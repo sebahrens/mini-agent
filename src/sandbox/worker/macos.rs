@@ -89,8 +89,9 @@ const HOSTED_SENTINEL_CONTENT: &[u8] = b"macos-containment-sentinel-v1";
 const GUARDIAN_NORMAL_RELEASE: u8 = 0xa5;
 const GUARDIAN_WORKER_REAPED: u8 = 0x5a;
 // Only majors that passed the exact non-libtest production-binary matrix are enabled. Ready alone
-// is never availability evidence. macOS 26 passed on 26.5.2; other majors remain fail closed.
-const VALIDATED_MACOS_MAJORS: &[u32] = &[26];
+// is never availability evidence. macOS 26 passed on 26.5.2 and macOS 27 on 27.2.1; other majors
+// remain fail closed.
+const VALIDATED_MACOS_MAJORS: &[u32] = &[26, 27];
 // Darwin maps the dyld shared-cache address range into every process. Leave enough virtual-address
 // headroom for that non-resident mapping; the inherited hard limit may impose a stricter ceiling.
 // QuickJS retains its independent 64 MiB allocator cap.
@@ -6217,7 +6218,8 @@ mod tests {
         for invalid in [b"".as_slice(), b"0.1", b"future", b".15"] {
             assert!(parse_macos_major(invalid).is_err(), "accepted {invalid:?}");
         }
-        assert_eq!(VALIDATED_MACOS_MAJORS, &[26]);
+        assert_eq!(parse_macos_major(b"27.2.1\n").unwrap(), 27);
+        assert_eq!(VALIDATED_MACOS_MAJORS, &[26, 27]);
     }
 
     #[test]

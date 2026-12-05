@@ -1,10 +1,10 @@
 # Phase 6 — Brokered Cross-Platform JavaScript Runtime
 
 - **Document role**: normative phase specification
-- **Specification version**: 1.3.0
+- **Specification version**: 1.4.0
 - **Delivery status**: delivered
 - **Owner**: mini-agent maintainers
-- **Last reconciled**: 2026-09-06
+- **Last reconciled**: 2026-12-05
 - **Entry dependency**: the indexed Phase 1–5 contracts whose behavior Phase 6 preserves
 - **Exit dependency**: every gate and acceptance requirement in this document
 
@@ -69,7 +69,7 @@ one source-level realm. It cannot create authority: every
 request is still intersected with parent session permissions and target-narrowing policy, and the
 grant is bound to the parent-created invocation. Platform containment separately removes ambient
 filesystem, network, credential, database, and parent-memory authority. An available Linux worker
-and an attested Windows worker also deny process creation. On validated macOS 26 hosts, macOS
+and an attested Windows worker also deny process creation. On validated macOS 26 and 27 hosts, macOS
 implements the explicitly weaker scoped boundary below and reports `DeprecatedBestEffort`; every
 production status check still requires the complete production-binary live preflight. Other macOS
 majors remain unavailable.
@@ -755,7 +755,7 @@ unavailable.
 | Platform | Required worker containment |
 |----------|-----------------------------|
 | Linux | Available only after a broker-only empty-root bubblewrap preflight proves isolated namespaces/environment, exact mounts, resource limits, and in-worker seccomp denial of process creation and execution. |
-| macOS | Available on validated macOS 26 hosts with typed `DeprecatedBestEffort` assurance. The launcher descriptor-publishes a one-time image, unlinks it after authenticated Ready, gracefully shuts down and reaps the exact process, explicitly retires its lease/directory, and repeats the worker denial/readback plus guardian parent-death preflight. Other majors remain unavailable. |
+| macOS | Available on validated macOS 26 and 27 hosts with typed `DeprecatedBestEffort` assurance. The launcher descriptor-publishes a one-time image, unlinks it after authenticated Ready, gracefully shuts down and reaps the exact process, explicitly retires its lease/directory, and repeats the worker denial/readback plus guardian parent-death preflight. Other majors remain unavailable. |
 | Windows | Available only after a cached minimal production attestation observes the LPAC/token shape, protocol handles, selected Job/mitigation state, closed protocol probe, fresh runtime, and clean shutdown for the same launcher used for real work. It does not establish filesystem, credential, network, actual-child, omitted-handle, or install-root denial. The hosted full canary/install-location gate is separate reference-runner evidence. |
 
 The Linux launcher is a dedicated broker-only bubblewrap profile, not the general command
@@ -796,7 +796,7 @@ completed Hello/Ready handshake and valid contained `RunStep`,
 and disappearance of the exact controlled sleeper PID/start-time after process-group teardown.
 
 Containment availability and the real backend are probed before JS is advertised. An available
-Linux or Windows worker denies process creation/exec. Validated macOS 26 reports the weaker scoped
+Linux or Windows worker denies process creation/exec. Validated macOS 26 and 27 report the weaker scoped
 `DeprecatedBestEffort` assurance only after the complete live matrix below passes. A backend that
 is absent, untrusted, misconfigured, unverifiable, or unable to apply every required restriction
 makes JS unavailable.
@@ -804,7 +804,7 @@ makes JS unavailable.
 ### macOS standalone-CLI containment gate
 
 The standalone macOS CLI reports available `Seatbelt` with typed `DeprecatedBestEffort` assurance
-only on validated macOS 26 hosts after the complete live preflight passes. This boundary trusts the
+only on validated macOS 26 and 27 hosts after the complete live preflight passes. This boundary trusts the
 parent-selected current executable and authenticated bootstrap, excludes hostile same-UID peer
 processes, and treats request evaluation after authenticated Ready as untrusted. The earlier real
 local probes on macOS 26 preserve the constraints that motivated the one-time-image transition:
@@ -826,6 +826,13 @@ macOS 26 is allowlisted after the exact installed production binary emitted
 `MACOS_CONTAINMENT_MATRIX_V1=passed` on macOS 26.5.2 for the complete worker denial/readback,
 one-time-image lifecycle, and guardian parent-death matrix. Availability is still recomputed by
 that same preflight, so a rejected profile or failed control returns typed unavailable.
+
+**macOS 27 allowlisted (`mini-agent-srs86`; amendment 2026-12-05).** The installed 1.12.0
+production binary emitted `MACOS_CONTAINMENT_MATRIX_V1=passed` on macOS 27.2.1 (build 26B131,
+Apple silicon) with isolated application roots, and the ignored `macos_js_worker_containment` test
+and the named-FIFO regression passed on the same host without skipping. This is local developer-host
+evidence: CI has no macOS 27 row, so a later 27.x change is caught by the per-host live preflight and
+not by a hosted gate. The containment checklist, profile and assurance level are unchanged.
 The parent-side stage tokens (`MACOS_CONTAINMENT_MATRIX_FAILED=<stage>`,
 `MACOS_PARENT_DEATH_FAILED=<stage>` and the relayed worker `MACOS_CONTAINMENT_PROBE_FAILED=<code>`)
 reach stderr only in the hosted production-binary matrix (`MINI_AGENT_INTERNAL_MACOS_HOSTED_LIFECYCLE`)
@@ -1024,7 +1031,7 @@ resource-limit readback; and dedicated guardian process-group ownership. The par
 requires graceful shutdown/reap/retirement, sentinel integrity, guardian parent-death whole-group
 disappearance, and controlled one-day-policy stale recovery with the exact canary-owned publication
 identity removed. Concurrent mini-agent publications are not misclassified as canary orphans.
-The cached status path and hosted marker call the same full preflight. Only macOS 26 is currently
+The cached status path and hosted marker call the same full preflight. Only macOS 26 and 27 are currently
 allowlisted; no other major is enabled until that matrix passes there. Enclosing sandboxes that
 reject nested `sandbox-exec` remain a fail-closed environment-blocked observation. Every failure
 remains typed unavailable; there is no uncontained fallback.

@@ -116,7 +116,7 @@ fn macos_worker_launcher_source_owns_the_one_time_publication_transition() {
         "unlink_after_exec",
         "retire_after_reap",
         "ParentFrame::Shutdown",
-        "VALIDATED_MACOS_MAJORS: &[u32] = &[26]",
+        "VALIDATED_MACOS_MAJORS: &[u32] = &[26, 27]",
         "run_full_containment_preflight",
         "attest_hosted_worker_containment",
         "probe_guardian_parent_death",
