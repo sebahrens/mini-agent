@@ -4969,3 +4969,148 @@ async fn model_listing48_actual_selection_uses_completed_metadata_and_retains_lo
 
 #[path = "compaction_hook_tests.rs"]
 mod compaction_hook_tests;
+
+fn ctrl_key(c: char) -> UserEvent {
+    UserEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+/// Builds `$app` (an owned app on a provider that holds the turn open) in
+/// the caller's scope; `$start` runs a turn first.
+macro_rules! chord_fixture {
+    ($roots:ident, $provider:ident, $app:ident, $start:expr) => {
+        #[cfg(feature = "hooks")]
+        let _hooks = crate::tests::fake_model::dispatcher_guard::acquire();
+        let $roots = Roots::new();
+        let $provider = Provider::new(vec!["hold-open"]).await;
+        let cfg = $provider.config();
+        let cli = crate::cli::Cli {
+            no_session: true,
+            no_tools: true,
+            ..Default::default()
+        };
+        let workspace = $roots.workspace();
+        let mut context = crate::context::load(true).for_workspace_binding(true, &workspace);
+        let mut session = Session::new(
+            "chord1",
+            "owned-model",
+            128_000,
+            workspace.root().to_str().unwrap(),
+        );
+        let mut $app = owned_app(ui(
+            &cli,
+            &cfg,
+            &mut session,
+            &mut context,
+            workspace,
+            SecurityMode::Standard,
+        ));
+        if $start {
+            user(&mut $app, UserEvent::Paste("original task".into())).await;
+            key(&mut $app, KeyCode::Enter).await;
+            assert!($app.run.is_running);
+        }
+    };
+}
+
+fn shown(app: &App<'_>) -> String {
+    let lines = app.renderer.feed().line_count(4096);
+    app.renderer
+        .feed()
+        .selected_text(4096, 0, lines.saturating_sub(1))
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn send_queue_chord_moves_pending_inputs_to_steering_in_order() {
+    chord_fixture!(_roots, provider, app, true);
+    app.run.pending_inputs.extend(["a".into(), "b".into()]);
+    user(&mut app, ctrl_key('x')).await;
+    assert!(app.pending_chord.is_some());
+    assert_eq!(
+        app.run.pending_inputs.len(),
+        2,
+        "prefix alone sends nothing"
+    );
+    user(&mut app, ctrl_key('s')).await;
+    assert!(app.pending_chord.is_none());
+    assert!(app.run.pending_inputs.is_empty());
+    assert_eq!(
+        app.run.steering.as_ref().unwrap().pending_text().as_deref(),
+        Some("a\n\nb")
+    );
+    assert!(app.input.buffer.is_empty());
+    assert!(shown(&app).contains("steering pending (2 queued inputs"));
+    drop(app);
+    provider.cancel().await;
+}
+
+#[tokio::test]
+async fn send_queue_chord_keeps_items_when_run_does_not_accept_steering() {
+    chord_fixture!(_roots, provider, app, true);
+    app.run.steering = None;
+    app.run.pending_inputs.extend(["a".into(), "b".into()]);
+    user(&mut app, ctrl_key('x')).await;
+    user(&mut app, ctrl_key('s')).await;
+    assert_eq!(app.run.pending_inputs, ["a", "b"]);
+    let text = shown(&app);
+    assert!(text.contains("this run does not accept steering"), "{text}");
+    assert!(text.contains("2 still queued"), "{text}");
+    drop(app);
+    provider.cancel().await;
+}
+
+#[tokio::test]
+async fn ctrl_x_then_other_key_is_not_swallowed() {
+    chord_fixture!(_roots, provider, app, false);
+    user(&mut app, ctrl_key('x')).await;
+    assert!(app.input.buffer.is_empty(), "prefix is not inserted");
+    key(&mut app, KeyCode::Char('q')).await;
+    assert!(app.pending_chord.is_none());
+    assert_eq!(app.input.buffer, "q");
+    drop(app);
+    provider.cancel().await;
+}
+
+#[tokio::test]
+async fn ctrl_x_prefix_expires_after_timeout() {
+    chord_fixture!(_roots, provider, app, true);
+    app.run.pending_inputs.push_back("a".into());
+    user(&mut app, ctrl_key('x')).await;
+    let (first, _) = app.pending_chord.unwrap();
+    let stale = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .expect("monotonic clock has run for 5 s");
+    app.pending_chord = Some((first, stale));
+    user(&mut app, ctrl_key('s')).await;
+    assert_eq!(
+        app.run.pending_inputs.len(),
+        1,
+        "stale prefix does not fire"
+    );
+    drop(app);
+    provider.cancel().await;
+}
+
+#[tokio::test]
+async fn send_queue_idle_reports_nothing_to_send() {
+    chord_fixture!(_roots, provider, app, false);
+    user(&mut app, ctrl_key('x')).await;
+    user(&mut app, ctrl_key('s')).await;
+    assert_eq!(
+        app.renderer.recent_notices().last().map(String::as_str),
+        Some("queue is empty")
+    );
+    app.run.pending_inputs.push_back("parked".into());
+    user(&mut app, ctrl_key('x')).await;
+    user(&mut app, ctrl_key('s')).await;
+    assert_eq!(app.run.pending_inputs, ["parked"]);
+    assert!(
+        app.renderer
+            .recent_notices()
+            .last()
+            .unwrap()
+            .contains("start automatically")
+    );
+    drop(app);
+    provider.cancel().await;
+}

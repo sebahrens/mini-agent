@@ -582,10 +582,21 @@ const ACTION_HELP: &[(&str, &str)] = &[
     ("paste_clipboard", "paste clipboard text or image"),
     ("toggle_vim", "toggle vim editing"),
     ("show_keys", "list the effective key bindings"),
+    (
+        "send_queue",
+        "send queued prompts to the model now (steering)",
+    ),
 ];
 
 /// "ctrl+shift+o" -> "Ctrl+Shift+O", "pageup" -> "PgUp".
 fn pretty_key(chord: &str) -> String {
+    if chord.contains(' ') {
+        return chord
+            .split_whitespace()
+            .map(pretty_key)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     chord
         .split('+')
         .map(|part| match part {

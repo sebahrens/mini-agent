@@ -66,6 +66,7 @@ pub(super) fn fixture_app(ui: UiContext<'_>) -> App<'_> {
         mcp_admin: None,
         model_cache_generation: 0,
         ctrl_c_exit_armed: false,
+        pending_chord: None,
         session_start_task: None,
         skill_commands: None,
         update_notice: None,

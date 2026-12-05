@@ -4997,12 +4997,23 @@ vim_mode = true
 
 [keys]
 line_start = ["f2"]
-open_editor = ["ctrl+x"]
+open_editor = ["f4"]
 undo = ["ctrl+z"]
 ```
 
 `Ctrl+Z` suspends the TUI to the shell on Unix unless you bind it (as `undo` above does);
 see COMMANDS.md.
+
+An app action may also be bound to a two-key sequence written as two chords
+separated by a space, for example `send_queue = ["ctrl+j ctrl+s"]` (at most two
+chords; editor actions cannot use sequences). `send_queue` (default
+`ctrl+x ctrl+s`) sends the queued prompts to the model now (COMMANDS.md). The
+first key of a sequence is consumed and waits 1.5 s for the second; any other
+second key is handled as usual. A sequence's first chord must not be bound to a
+single-chord action: an explicit sequence that collides is rejected with "key
+chord prefix collides with a binding", while binding the default prefix alone
+(for example `open_editor = ["ctrl+x"]`) wins and leaves the default
+`send_queue` sequence unavailable.
 
 `/keys` lists the effective action/chord map. Empty arrays disable an action;
 explicit chords must be unique. At most eight chords per action are accepted,

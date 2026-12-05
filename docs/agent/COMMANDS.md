@@ -37,6 +37,8 @@ Every [`/cron`](#cron) verb also works while busy; a schedule only fires once th
 The default footer keeps shared todo progress (`todo:<done>/<total>`) and queued inputs
 (`queue:<n>`) visible when nonempty, subject to the usual whole-item width priorities.
 Completed and cancelled todos count as done; a temporarily locked store displays `todo:?`.
+A custom `[statusline]` that does not place `queue` still shows `queue:<n>` while inputs
+are queued, appended to the first line; nothing is added when the queue is empty.
 
 ## Session
 
@@ -901,7 +903,7 @@ one JSON object, which carries the extra `note` and `next_command` fields.
 | `Enter` | Send message. |
 | `Shift+Enter` or `Alt+Enter` | Insert newline. Shift+Enter is only distinguishable from Enter in terminals that speak the kitty keyboard protocol (kitty, WezTerm, Ghostty, iTerm2 with CSI u enabled, recent Windows Terminal); in macOS Terminal.app, the default VS Code integrated terminal and tmux without `extended-keys` it arrives as a plain Enter and sends the draft. Alt+Enter needs the terminal to send ESC-CR (Terminal.app: enable "Use Option as Meta key"). |
 | `Ctrl+J` or `\` then `Enter` | Insert newline in any terminal. A lone Ctrl+J inserts a newline; a trailing backslash before the cursor is replaced by a newline when you press Enter (a doubled `\\` still submits). A Ctrl+J that arrives inside a paste burst is treated as pasted text. To bind another key, add a `newline` entry to your keybindings config (defaults: `shift+enter`, `alt+enter`); in tmux set `extended-keys on` to pass Shift+Enter through. |
-| `Ctrl+C` | Cancel the current agent response, validation, or shell command. Typed follow-up drafts remain in the editor unless the failed prompt is restored; in that case Ctrl+Y can recover the displaced draft. Queued inputs are dropped with a count. When idle it clears a non-empty draft (Ctrl+Y brings it back). The first press immediately acknowledges the interrupt and arms exit before cleanup begins; only a second consecutive `Ctrl+C` exits, with a shutdown acknowledgment. Any intervening key or paste disarms exit. |
+| `Ctrl+C` | Cancel the current agent response, validation, or shell command. Typed follow-up drafts remain in the editor unless the failed prompt is restored; in that case Ctrl+Y can recover the displaced draft. A prompt restored by an interrupt before any agent progress is typed over: the first printable character or paste replaces it (the old text goes to the kill ring, so Ctrl+Y recovers it), while cursor and edit keys keep it editable and Enter resends it unchanged; a dim notice says so. Queued inputs are dropped with a count. When idle it clears a non-empty draft (Ctrl+Y brings it back). The first press immediately acknowledges the interrupt and arms exit before cleanup begins; only a second consecutive `Ctrl+C` exits, with a shutdown acknowledgment. Any intervening key or paste disarms exit. |
 | `Ctrl+D` | Same interrupt behavior as `Ctrl+C` while something runs. When idle it deletes the character under the cursor in a non-empty draft and quits on an empty input. |
 | `Ctrl+Shift+C` | Copy selected text through the Unicode clipboard on Windows. |
 | `Ctrl+V` | Paste Unicode clipboard text at the cursor on Windows. |
@@ -915,6 +917,7 @@ one JSON object, which carries the extra `note` and `next_command` fields.
 | `Alt+D` | Delete the next word. |
 | `Alt+Backspace` | Delete the previous word (like `Ctrl+W`). |
 | Other `Ctrl`/`Alt` letters | Ignored in the input and pickers; they never type the plain letter. With macOS Option-as-Meta enabled, Option-layer characters such as `@` on a German layout arrive as `Alt`+letter, so disable Option-as-Meta (or use the right Option key without it) to type them. |
+| `Ctrl+X Ctrl+S` | Send the queued prompts (typed while a turn runs) to the model now (`send_queue`, a two-key chord: the first key waits 1.5 s for the second, any other second key is handled normally). Each queued prompt is delivered in order as its own steering message at the next tool-batch boundary, like `/steer`; if steering is unavailable (or a prompt contains an `@agent:` mention, which would lose its routing) the remaining prompts stay queued and the reason is shown. With nothing running the queued prompts start automatically as before, and an empty queue reports it. `/steer` and `running_input = "steer"` remain the direct routes. Rebind under `[keys]` ([CONFIG.md](CONFIG.md#keyboard-bindings-and-vim-editing)). |
 | `Ctrl+Y` / `Alt+Y` | Yank the last deletion / rotate the kill ring. |
 | `Ctrl+G` | Open the current input in the system editor (`$EDITOR`). |
 | `Ctrl+O` | Launch `lazygit` (git TUI) in the project directory. (It was `Ctrl+H`, which many terminals send for Backspace; `Ctrl+H` is now always backspace.) tmux leaves `Ctrl+O` unbound by default; zellij's default keymap claims it for its session mode, so there switch zellij to locked mode (`Ctrl+G`) first or use zellij's `unlock-first` preset, as for `Ctrl+G` and the other editing keys. |

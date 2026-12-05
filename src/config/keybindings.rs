@@ -46,6 +46,7 @@ pub(crate) enum KeyAction {
     PasteClipboard,
     ToggleVim,
     ShowKeys,
+    SendQueue,
 }
 
 #[derive(Clone, Copy)]
@@ -139,6 +140,7 @@ const SPECS: &[ActionSpec] = &[
     },
     app!(ToggleVim, "toggle_vim",),
     app!(ShowKeys, "show_keys",),
+    app!(SendQueue, "send_queue", "ctrl+x ctrl+s"),
 ];
 
 /// The parsed default chords of each entry of [`SPECS`] (same order), parsed
@@ -151,11 +153,62 @@ fn default_chords() -> &'static [Vec<KeyChord>] {
             .map(|spec| {
                 spec.defaults
                     .iter()
+                    .filter(|text| !text.contains(' '))
                     .map(|text| KeyChord::parse(text).expect("static key chord"))
                     .collect()
             })
             .collect()
     })
+}
+
+/// The parsed two-chord default sequences of each entry of [`SPECS`].
+fn default_sequences() -> &'static [Vec<(KeyChord, KeyChord)>] {
+    static DEFAULTS: OnceLock<Vec<Vec<(KeyChord, KeyChord)>>> = OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        SPECS
+            .iter()
+            .map(|spec| {
+                spec.defaults
+                    .iter()
+                    .filter(|text| text.contains(' '))
+                    .map(
+                        |text| match KeySequence::parse(text).expect("static key sequence") {
+                            KeySequence::Two(first, second) => (first, second),
+                            KeySequence::One(_) => unreachable!("sequence has a space"),
+                        },
+                    )
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+/// One configured key: a single chord or a two-chord sequence (a prefix key
+/// followed by a second key, for example `ctrl+x ctrl+s`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeySequence {
+    One(KeyChord),
+    Two(KeyChord, KeyChord),
+}
+
+impl KeySequence {
+    /// Chords are separated by ASCII whitespace; at most two are accepted.
+    pub(crate) fn parse(text: &str) -> Result<Self, &'static str> {
+        if text.len() > 40 {
+            return Err("key chord is empty, too long, or contains control characters");
+        }
+        // Exactly one space between chords: stray whitespace is an error.
+        let mut parts = text.split(' ');
+        let first = KeyChord::parse(parts.next().ok_or("key chord is empty")?)?;
+        let Some(second) = parts.next() else {
+            return Ok(Self::One(first));
+        };
+        let second = KeyChord::parse(second)?;
+        if parts.next().is_some() {
+            return Err("key sequence has more than two chords");
+        }
+        Ok(Self::Two(first, second))
+    }
 }
 
 /// Every spec paired with its parsed default chords.
@@ -248,6 +301,9 @@ impl KeyChord {
 #[cfg_attr(not(windows), derive(Default))]
 pub(crate) struct KeyBindings {
     overrides: Vec<(KeyAction, Vec<KeyChord>)>,
+    /// Two-chord overrides, per action (an action listed here is also present,
+    /// possibly with no single chords, in `overrides`).
+    sequences: Vec<(KeyAction, Vec<(KeyChord, KeyChord)>)>,
     native_clipboard: bool,
 }
 
@@ -256,6 +312,7 @@ impl Default for KeyBindings {
     fn default() -> Self {
         Self {
             overrides: Vec::new(),
+            sequences: Vec::new(),
             native_clipboard: true,
         }
     }
@@ -285,18 +342,98 @@ impl KeyBindings {
                 return Err("too many chords for one key action");
             }
             let mut parsed = Vec::with_capacity(keys.len());
+            let mut pairs = Vec::new();
             for text in keys {
-                let chord = KeyChord::parse(text)?;
-                // Editor/global overlap exists in defaults (Ctrl+D); explicit
-                // overrides must be unambiguous instead of silently losing.
-                if !assigned.insert(chord) {
-                    return Err("key chord is assigned more than once");
+                match KeySequence::parse(text)? {
+                    KeySequence::One(chord) => {
+                        // Editor/global overlap exists in defaults (Ctrl+D);
+                        // explicit overrides must be unambiguous instead of
+                        // silently losing.
+                        if !assigned.insert(chord) {
+                            return Err("key chord is assigned more than once");
+                        }
+                        parsed.push(chord);
+                    }
+                    KeySequence::Two(first, second) => {
+                        if spec.editor {
+                            return Err("key sequences are only supported for app actions");
+                        }
+                        if pairs.contains(&(first, second))
+                            || result
+                                .sequences
+                                .iter()
+                                .any(|(_, p)| p.contains(&(first, second)))
+                        {
+                            return Err("key chord is assigned more than once");
+                        }
+                        pairs.push((first, second));
+                    }
                 }
-                parsed.push(chord);
             }
             result.overrides.push((spec.action, parsed));
+            if !pairs.is_empty() {
+                result.sequences.push((spec.action, pairs));
+            }
+        }
+        // A sequence prefix must not shadow a single-chord binding of the
+        // same scope: explicit single chords and still-active app defaults.
+        for (_, pairs) in &result.sequences {
+            for (first, _) in pairs {
+                if assigned.contains(first)
+                    || specs_with_defaults().any(|(spec, chords)| {
+                        !spec.editor
+                            && result.default_available(spec)
+                            && !result.overrides.iter().any(|(a, _)| *a == spec.action)
+                            && chords.contains(first)
+                    })
+                {
+                    return Err("key chord prefix collides with a binding");
+                }
+            }
         }
         Ok(result)
+    }
+
+    /// Two-chord sequences in effect: overrides, plus the defaults of actions
+    /// that were not rebound and whose prefix no single-chord override took.
+    fn active_sequences(&self) -> impl Iterator<Item = (KeyAction, KeyChord, KeyChord)> + '_ {
+        let overridden = self.sequences.iter().flat_map(|(action, pairs)| {
+            pairs
+                .iter()
+                .map(move |(first, second)| (*action, *first, *second))
+        });
+        let defaults = SPECS
+            .iter()
+            .zip(default_sequences())
+            .filter(|(spec, _)| {
+                self.default_available(spec)
+                    && !self.overrides.iter().any(|(a, _)| *a == spec.action)
+            })
+            .flat_map(|(spec, pairs)| {
+                pairs
+                    .iter()
+                    .map(move |(first, second)| (spec.action, *first, *second))
+            })
+            .filter(|(_, first, _)| {
+                !self
+                    .overrides
+                    .iter()
+                    .any(|(_, chords)| chords.contains(first))
+            });
+        overridden.chain(defaults)
+    }
+
+    /// Whether `key` begins a configured two-chord sequence.
+    pub(crate) fn is_prefix(&self, key: KeyEvent) -> bool {
+        self.active_sequences()
+            .any(|(_, first, _)| first.matches(key))
+    }
+
+    /// The action of the two-chord sequence `first second`, if bound.
+    pub(crate) fn sequence_action(&self, first: KeyEvent, second: KeyEvent) -> Option<KeyAction> {
+        self.active_sequences()
+            .find(|(_, a, b)| a.matches(first) && b.matches(second))
+            .map(|(action, _, _)| action)
     }
 
     pub(crate) fn action(&self, key: KeyEvent, editor: bool) -> Option<KeyAction> {
@@ -404,10 +541,16 @@ impl KeyBindings {
                     .iter()
                     .find(|(action, _)| *action == spec.action)
                 {
-                    chords
+                    let mut keys = chords
                         .iter()
                         .map(|chord| chord.describe())
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    for (action, first, second) in self.active_sequences() {
+                        if action == spec.action {
+                            keys.push(format!("{} {}", first.describe(), second.describe()));
+                        }
+                    }
+                    keys
                 } else if !self.default_available(spec) {
                     Vec::new()
                 } else {
@@ -415,8 +558,10 @@ impl KeyBindings {
                         .iter()
                         .position(|candidate| candidate.action == spec.action)
                         .expect("spec from SPECS");
-                    spec.defaults
+                    let mut keys: Vec<String> = spec
+                        .defaults
                         .iter()
+                        .filter(|text| !text.contains(' '))
                         .zip(&default_chords()[index])
                         .filter(|(_, chord)| {
                             !self
@@ -425,7 +570,13 @@ impl KeyBindings {
                                 .any(|(_, chords)| chords.contains(chord))
                         })
                         .map(|(text, _)| (*text).to_owned())
-                        .collect()
+                        .collect();
+                    for (action, first, second) in self.active_sequences() {
+                        if action == spec.action {
+                            keys.push(format!("{} {}", first.describe(), second.describe()));
+                        }
+                    }
+                    keys
                 };
                 (spec.name, keys)
             })
@@ -595,6 +746,7 @@ mod tests {
             let expected: Vec<KeyChord> = spec
                 .defaults
                 .iter()
+                .filter(|text| !text.contains(' '))
                 .map(|text| KeyChord::parse(text).unwrap())
                 .collect();
             assert_eq!(chords, &expected, "{}", spec.name);
@@ -836,5 +988,86 @@ mod tests {
                 .iter()
                 .any(|line| line == "submit: enter")
         );
+    }
+
+    #[test]
+    fn key_sequence_parses_two_chords_and_rejects_three_or_bad_parts() {
+        assert!(matches!(
+            KeySequence::parse("ctrl+x ctrl+s"),
+            Ok(KeySequence::Two(..))
+        ));
+        assert!(matches!(
+            KeySequence::parse("ctrl+x"),
+            Ok(KeySequence::One(_))
+        ));
+        for bad in [
+            "ctrl+x ctrl+s ctrl+d",
+            "ctrl+x  ",
+            "ctrl+x foo bar",
+            " ",
+            "",
+        ] {
+            assert!(KeySequence::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn default_send_queue_sequence_resolves() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let defaults = KeyBindings::default();
+        assert!(defaults.is_prefix(ctrl('x')));
+        assert!(!defaults.is_prefix(ctrl('s')));
+        assert_eq!(
+            defaults.sequence_action(ctrl('x'), ctrl('s')),
+            Some(KeyAction::SendQueue)
+        );
+        assert_eq!(
+            defaults.sequence_action(
+                ctrl('x'),
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)
+            ),
+            None
+        );
+        let keys = defaults.action_keys();
+        let (_, send) = keys.iter().find(|(n, _)| *n == "send_queue").unwrap();
+        assert_eq!(send, &vec!["ctrl+x ctrl+s".to_owned()]);
+    }
+
+    #[test]
+    fn sequence_prefix_collision_with_single_chord_is_decided_per_side() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        // A single-chord override of the prefix wins; the default sequence is
+        // dropped without an error.
+        let settings = BTreeMap::from([("open_editor".into(), vec!["ctrl+x".into()])]);
+        let bindings = KeyBindings::from_overrides(Some(&settings)).unwrap();
+        assert!(!bindings.is_prefix(ctrl('x')));
+        assert_eq!(
+            bindings.action(ctrl('x'), false),
+            Some(KeyAction::OpenEditor)
+        );
+        // An explicit sequence whose prefix is a single-chord binding is an error.
+        for settings in [
+            BTreeMap::from([
+                ("open_editor".into(), vec!["ctrl+j".into()]),
+                ("send_queue".into(), vec!["ctrl+j ctrl+s".into()]),
+            ]),
+            // ctrl+g is the default open_editor chord.
+            BTreeMap::from([("send_queue".into(), vec!["ctrl+g ctrl+s".into()])]),
+        ] {
+            assert_eq!(
+                KeyBindings::from_overrides(Some(&settings)).unwrap_err(),
+                "key chord prefix collides with a binding"
+            );
+        }
+        let ok = BTreeMap::from([("send_queue".into(), vec!["ctrl+j ctrl+s".into()])]);
+        let bindings = KeyBindings::from_overrides(Some(&ok)).unwrap();
+        assert_eq!(
+            bindings.sequence_action(ctrl('j'), ctrl('s')),
+            Some(KeyAction::SendQueue)
+        );
+        assert!(!bindings.is_prefix(ctrl('x')));
+        // Sequences are only for app actions.
+        let editor = BTreeMap::from([("submit".into(), vec!["ctrl+j ctrl+s".into()])]);
+        assert!(KeyBindings::from_overrides(Some(&editor)).is_err());
     }
 }

@@ -1116,3 +1116,46 @@ fn a_high_priority_vim_label_survives_a_narrow_fit() {
     let text = line_text(&statusline::fit_line(&spans, 20));
     assert!(text.contains("NORMAL") || text.contains("N "), "{text}");
 }
+
+#[test]
+fn custom_layout_without_queue_item_appends_queue_count_when_nonempty() {
+    let session = Session::new("provider", "model", 128_000, "");
+    let spec = StatusLineConfig {
+        lines: vec![StatusLineLine {
+            segments: vec![seg("cwd"), seg("prompt")],
+        }],
+    };
+    let mut live = ctx();
+    assert!(!line_text(&statusline::build_lines(&spec, &session, &live)[0]).contains("queue:"));
+    live.queued_inputs = 2;
+    let text = line_text(&statusline::build_lines(&spec, &session, &live)[0]);
+    assert!(text.contains("queue:2"), "{text}");
+    // An empty first line gets the label without a leading separator.
+    let bare = StatusLineConfig {
+        lines: vec![StatusLineLine { segments: vec![] }],
+    };
+    assert_eq!(
+        line_text(&statusline::build_lines(&bare, &session, &live)[0]),
+        "queue:2"
+    );
+}
+
+#[test]
+fn custom_layout_that_places_queue_does_not_duplicate_it() {
+    let session = Session::new("provider", "model", 128_000, "");
+    let spec = StatusLineConfig {
+        lines: vec![
+            StatusLineLine {
+                segments: vec![seg("cwd")],
+            },
+            StatusLineLine {
+                segments: vec![seg("queue")],
+            },
+        ],
+    };
+    let mut live = ctx();
+    live.queued_inputs = 3;
+    let lines = statusline::build_lines(&spec, &session, &live);
+    let all: String = lines.iter().map(|l| line_text(l)).collect();
+    assert_eq!(all.matches("queue:").count(), 1, "{all}");
+}

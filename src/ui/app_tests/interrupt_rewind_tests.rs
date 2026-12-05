@@ -917,3 +917,88 @@ async fn interrupt_keeps_the_partial_output_of_a_running_shell_call() {
     );
     assert!(!result.content.contains("outcome is unknown"));
 }
+
+/// mini-agent-miame: after an interrupt restores the prompt, typing replaces
+/// it instead of concatenating, and the old text stays recoverable.
+#[tokio::test]
+async fn interrupted_prompt_restored_then_new_text_does_not_concatenate() {
+    let root = crate::tests::OwnedTestDirectory::new("app-interrupt-typeover");
+    let _environment = crate::tests::ScopedProcessEnv::set(&[
+        (
+            "MINI_AGENT_CONFIG_DIR",
+            Some(root.path().join("config").into_os_string()),
+        ),
+        (
+            "MINI_AGENT_DATA_DIR",
+            Some(root.path().join("data").into_os_string()),
+        ),
+        (
+            "MINI_AGENT_STATE_DIR",
+            Some(root.path().join("state").into_os_string()),
+        ),
+        (
+            "MINI_AGENT_CACHE_DIR",
+            Some(root.path().join("cache").into_os_string()),
+        ),
+    ]);
+    let cli = crate::cli::Cli {
+        no_session: true,
+        no_tools: true,
+        no_sandbox: true,
+        ..Default::default()
+    };
+    let cfg = crate::config::Config::default();
+    let workspace = Arc::new(crate::paths::WorkspaceBinding::capture(root.path()).unwrap());
+    let mut context = crate::context::load(true).for_workspace_binding(true, &workspace);
+    let mut session = Session::new("openrouter", "test-model", 128_000, "");
+    let ui = UiContext {
+        native_startup: None,
+        native_ticket: None,
+        #[cfg(feature = "hooks")]
+        pending_session_start_context: None,
+        cli: &cli,
+        cfg: &cfg,
+        session: &mut session,
+        context: &mut context,
+        workspace,
+        client: crate::provider::create_client(
+            "openrouter",
+            Some("unused-test-key"),
+            cfg.custom_providers_map(),
+            cfg.api_keys.as_ref(),
+        )
+        .unwrap(),
+        permission: None,
+        ask_tx: None,
+        sandbox: crate::sandbox::Sandbox::new(false, "none"),
+        prebuild_invalidated: Arc::new(AtomicBool::new(false)),
+        status_signals: None,
+        #[cfg(feature = "skills")]
+        skill_services: Arc::new(crate::extras::js::skills::session::SkillServiceOwner::new()),
+        #[cfg(feature = "mcp")]
+        mcp_manager: None,
+    };
+    let mut app = fixture_app(ui);
+    let pending = PendingMainTurn::capture(app.ui.session, "interrupted prompt");
+    crate::ui::mark_main_turn_started(app.ui.session, &mut app.run, pending);
+    app.abort_main_run().await.unwrap();
+    assert_eq!(app.input.buffer, "interrupted prompt");
+    let lines = app.renderer.feed().line_count(4096);
+    let shown = app
+        .renderer
+        .feed()
+        .selected_text(4096, 0, lines - 1)
+        .unwrap();
+    assert!(shown.contains("prompt restored"), "{shown}");
+    for c in ['h', 'i'] {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+            .await
+            .unwrap();
+    }
+    assert_eq!(app.input.buffer, "hi");
+    app.input.clear_buffer();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+        .await
+        .unwrap();
+    assert_eq!(app.input.buffer, "interrupted prompt");
+}
