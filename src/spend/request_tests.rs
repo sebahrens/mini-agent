@@ -911,7 +911,7 @@ async fn usd_budget_native_advisor_receipt_is_retained_and_next_request_refused(
 }
 
 #[tokio::test]
-async fn usd_budget_native_primary_missing_usage_blocks_paid_but_preserves_known_free_rates() {
+async fn usd_budget_native_primary_missing_usage_is_settled_at_the_request_bound() {
     for case in 0..5 {
         let free = case == 1;
         let root = crate::tests::OwnedTestDirectory::new("cost-primary-missing-usage");
@@ -965,26 +965,23 @@ async fn usd_budget_native_primary_missing_usage_blocks_paid_but_preserves_known
         assert_eq!(wire.calls.load(Ordering::Acquire), 1);
         let totals = ledger.summary().unwrap().all_time;
         assert_eq!(totals.records, 1);
-        assert_eq!(totals.unreported_records, 1);
-        assert_eq!(totals.unpriced_records, usize::from(!free));
-        assert_eq!(run.account.snapshot().tracking_error, !free);
-        assert_eq!(run.admit().is_ok(), free);
-        assert_eq!(run.admit_effect().is_ok(), free);
+        // mini-agent-139nc: a completion without usage is settled at the
+        // request's upper bound, so it neither latches tracking failure nor
+        // refuses the next request, paid model or free.
+        assert_eq!(totals.unreported_records, 0);
+        assert_eq!(totals.unpriced_records, 0);
+        assert!(!run.account.snapshot().tracking_error);
+        assert!(run.admit().is_ok());
+        assert!(run.admit_effect().is_ok());
         let row: serde_json::Value = serde_json::from_str(
             std::fs::read_to_string(root.path().join("usage.jsonl"))
                 .unwrap()
                 .trim(),
         )
         .unwrap();
-        assert_eq!(row["usage_reported"], false);
-        assert_eq!(
-            row["cost"],
-            if free {
-                serde_json::json!(0.0)
-            } else {
-                serde_json::Value::Null
-            }
-        );
+        assert_eq!(row["usage_reported"], true);
+        assert_eq!(row["estimated"], true);
+        let _ = free;
     }
 }
 

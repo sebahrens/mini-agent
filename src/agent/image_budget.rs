@@ -42,6 +42,9 @@ pub(crate) struct ImageProfile {
     scope: String,
     default_cap: usize,
     hard_limit: usize,
+    /// The catalog lists the model as text-only: every history image is
+    /// replaced by a placeholder in the request (mini-agent-hyhge).
+    text_only: bool,
 }
 
 impl ImageProfile {
@@ -72,6 +75,10 @@ impl ImageProfile {
             } else {
                 STRICT_HARD_LIMIT
             },
+            #[cfg(feature = "multimodal")]
+            text_only: crate::models_catalog::model_image_input(provider, model) == Some(false),
+            #[cfg(not(feature = "multimodal"))]
+            text_only: false,
         }
     }
 }
@@ -82,6 +89,7 @@ impl Default for ImageProfile {
             scope: String::new(),
             default_cap: MAX_REQUEST_IMAGES,
             hard_limit: STRICT_HARD_LIMIT,
+            text_only: false,
         }
     }
 }
@@ -183,6 +191,17 @@ fn placeholder(cap: usize) -> String {
         "[image omitted: an older image was dropped from this request to stay within the per-request image budget (at most {cap} images, {} MiB encoded). Re-read the file or re-capture the screen if it is still needed.]",
         MAX_REQUEST_IMAGE_BYTES / (1024 * 1024)
     )
+}
+
+fn text_only_placeholder() -> String {
+    "[image omitted: the current model has no image input; the image remains in the saved session]"
+        .to_owned()
+}
+
+/// Number of images (user, tool-result and assistant) in `messages`.
+#[cfg_attr(not(feature = "multimodal"), allow(dead_code))]
+pub(crate) fn count_images(messages: &[Message]) -> usize {
+    scan(messages).len()
 }
 
 fn encoded_len(image: &Image) -> usize {
@@ -341,6 +360,21 @@ impl ImageBudgetHook {
     }
 }
 
+impl ImageBudgetHook {
+    /// Whether the model of this request takes no image input. The agent is
+    /// built once per provider but rebuilt with the startup profile after
+    /// `/model` or a resume, so the running turn's own provider and model
+    /// (the spend run captured from the session) decide when it is available.
+    fn text_only_now(&self) -> bool {
+        #[cfg(feature = "multimodal")]
+        if let Some(run) = crate::spend::run::Run::current() {
+            return crate::models_catalog::model_image_input(run.provider_name(), run.model_name())
+                == Some(false);
+        }
+        self.profile.text_only
+    }
+}
+
 /// Whether the newest message alone cannot be sent: it exceeds the provider's
 /// hard image limit, the byte budget, or a cap a provider rejection lowered.
 fn prompt_refusal(prompt: &Message, cap: usize, profile: &ImageProfile) -> Option<String> {
@@ -371,6 +405,21 @@ impl<M: CompletionModel> AgentHook<M> for ImageBudgetHook {
         };
         *lock(&ACTIVE) = Some((self.profile.scope.clone(), self.profile.default_cap));
         let cap = scope_cap(&self.profile.scope, self.profile.default_cap);
+        if self.text_only_now() {
+            // A text-only model rejects any image part (OpenRouter answers 404
+            // "No endpoints found that support image input"). The saved session
+            // keeps the pixels for a later switch back to a vision model.
+            let count = scan(history).len();
+            if count == 0 {
+                return Flow::Continue;
+            }
+            let mut patched = history.to_vec();
+            replace(&mut patched, &vec![true; count], &text_only_placeholder());
+            queue_notice(format!(
+                "{count} image(s) in the conversation were replaced by a text placeholder: this model has no image input. They remain in the saved session."
+            ));
+            return Flow::patch_request(RequestPatch::new().history(patched));
+        }
         if let Some(reason) = prompt_refusal(prompt, cap, &self.profile) {
             return Flow::terminate(reason);
         }
@@ -446,6 +495,71 @@ mod tests {
             }
         }
         out
+    }
+
+    /// mini-agent-hyhge: a text-only model never receives an image part.
+    #[test]
+    fn text_only_model_elides_every_history_image() {
+        let history = vec![
+            Message::User {
+                content: OneOrMany::one(UserContent::Image(image(10))),
+            },
+            tool_image_message(1, 10),
+        ];
+        let prompt = Message::user("describe");
+        let hook = ImageBudgetHook {
+            profile: ImageProfile {
+                text_only: true,
+                ..ImageProfile::default()
+            },
+        };
+        let mut patched = history.clone();
+        replace(
+            &mut patched,
+            &vec![true; scan(&history).len()],
+            &text_only_placeholder(),
+        );
+        assert_eq!(count(&patched), 0);
+        assert!(texts(&patched).iter().any(|t| t.contains("no image input")));
+        assert!(hook.profile.text_only);
+        assert_eq!(count(std::slice::from_ref(&prompt)), 0);
+    }
+
+    #[tokio::test]
+    async fn text_only_hook_queues_a_notice_and_patches_the_request() {
+        use crate::tests::fake_model::text_turns;
+        use futures::StreamExt;
+        let _guard = CAP_TEST_LOCK.lock().await;
+        reset_cap_for_tests();
+        let model = text_turns([["ok"]]);
+        let agent = rig::agent::AgentBuilder::new(model.clone()).build();
+        let history: Vec<Message> = (0..3).map(|id| tool_image_message(id, 64)).collect();
+        let hook = ImageBudgetHook {
+            profile: ImageProfile {
+                text_only: true,
+                ..ImageProfile::default()
+            },
+        };
+        let mut stream = agent
+            .stream_chat(Message::user("describe"), history)
+            .add_hook(hook)
+            .await;
+        while let Some(item) = stream.next().await {
+            item.expect("request must be sent");
+        }
+        let notices = take_notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("no image input")),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn vision_model_profile_keeps_images() {
+        assert!(!ImageProfile::default().text_only);
+        assert!(!ImageProfile::for_provider("anthropic", "claude-sonnet-4-5").text_only);
     }
 
     #[test]

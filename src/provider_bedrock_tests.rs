@@ -384,7 +384,7 @@ async fn bedrock208_rejected_key_is_a_clear_terminal_error() {
         .await
         .unwrap();
         assert_eq!(requests, 1, "a {text} must not be retried");
-        let shown = crate::retry::with_provider_error_hint_for(&error, Some("bedrock"));
+        let shown = crate::retry::with_provider_error_hint_for(&error, Some("bedrock"), None);
         assert!(shown.contains(&text.to_string()), "{shown}");
         assert!(shown.contains("AWS_BEARER_TOKEN_BEDROCK"), "{shown}");
         assert!(!shown.contains("REJECTED_BEDROCK_KEY"), "{shown}");

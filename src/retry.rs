@@ -653,14 +653,17 @@ pub fn is_context_length_error_message(message: &str) -> bool {
 /// The user-facing text of a terminal provider error: the message plus
 /// recovery guidance for context overflow or a provider deadline.
 pub fn with_provider_error_hint(error: &(dyn std::error::Error + 'static)) -> String {
-    with_provider_error_hint_for(error, None)
+    with_provider_error_hint_for(error, None, None)
 }
 
 /// [`with_provider_error_hint`] naming `provider` and the environment variable
-/// it reads its key from in the 401/403 hint.
+/// it reads its key from in the 401/403 hint. `key_env` is the configured
+/// `api_key_env` of a custom provider (only the variable name, never a value);
+/// without it the built-in provider's variable is named when known.
 pub fn with_provider_error_hint_for(
     error: &(dyn std::error::Error + 'static),
     provider: Option<&str>,
+    key_env: Option<&str>,
 ) -> String {
     let message = with_context_length_hint(&error.to_string());
     if is_quota_exhausted_error(error) {
@@ -673,12 +676,16 @@ pub fn with_provider_error_hint_for(
         if hint == AUTH_FAILURE_HINT
             && let Some(provider) = provider
         {
-            let env = crate::auth::ProviderKind::from_name(provider)
-                .map(|kind| format!("`{}`", kind.env_var_name()))
-                .unwrap_or_else(|| "its configured key".into());
-            return format!(
-                "{message}\nCheck the API key for provider `{provider}`: environment variable {env}, an `api_keys` entry in the config, or run /login (or `mini-agent setup`)."
-            );
+            let env = key_env.map(str::to_owned).or_else(|| {
+                crate::auth::ProviderKind::from_name(provider)
+                    .map(|kind| kind.env_var_name().to_owned())
+            });
+            return match env {
+                Some(env) => format!(
+                    "{message}\nCheck the API key for provider `{provider}`: environment variable `{env}`, an `api_keys` entry in the config, or run /login (or `mini-agent setup`)."
+                ),
+                None => format!("{message}\n{hint}"),
+            };
         }
         return format!("{message}\n{hint}");
     }
@@ -737,6 +744,9 @@ pub const MODEL_NOT_FOUND_HINT: &str =
 /// Guidance for a model (or its routed endpoints) that cannot call tools.
 pub const TOOLS_UNSUPPORTED_HINT: &str = "This model or its available endpoints cannot call tools; pick another model (/models) or relax provider routing.";
 
+/// Guidance for a model (or its routed endpoints) that rejects image parts.
+pub const IMAGE_INPUT_UNSUPPORTED_HINT: &str = "This model's endpoints do not accept image input; drop the images, switch to a vision model, or start a new session.";
+
 /// Guidance for an OpenRouter data-policy / privacy-routing mismatch.
 pub const DATA_POLICY_HINT: &str = "No endpoint satisfies your account's data-policy or privacy settings for this model; relax them in the provider's privacy settings or pick another model.";
 
@@ -755,6 +765,11 @@ fn status_hint(error: &(dyn std::error::Error + 'static), message: &str) -> Opti
         && (lower.contains("support tool") || lower.contains("does not support tools"))
     {
         return Some(TOOLS_UNSUPPORTED_HINT);
+    }
+    if matches!(status, Some(400 | 404))
+        && (lower.contains("image input") || lower.contains("support image"))
+    {
+        return Some(IMAGE_INPUT_UNSUPPORTED_HINT);
     }
     if status == Some(404) && lower.contains("data policy") {
         return Some(DATA_POLICY_HINT);
@@ -945,11 +960,29 @@ mod tests {
             hint.contains("/login") && hint.contains("api_keys"),
             "{hint}"
         );
-        let named = with_provider_error_hint_for(&unauthorized, Some("anthropic"));
+        let named = with_provider_error_hint_for(&unauthorized, Some("anthropic"), None);
         assert!(
             named.contains("`anthropic`") && named.contains("ANTHROPIC_API_KEY"),
             "{named}"
         );
+        // mini-agent-6n1jw: a custom provider names its own variable, and an
+        // unknown one falls back to the generic wording.
+        let custom =
+            with_provider_error_hint_for(&unauthorized, Some("omlx"), Some("OMLX_API_KEY"));
+        assert!(custom.contains("OMLX_API_KEY"), "{custom}");
+        assert!(!custom.contains("its configured key"), "{custom}");
+        let unknown = with_provider_error_hint_for(&unauthorized, Some("omlx"), None);
+        assert!(!unknown.contains("its configured key"), "{unknown}");
+        assert!(unknown.contains(AUTH_FAILURE_HINT), "{unknown}");
+        // mini-agent-hyhge: the image-input 404 is not a base_url problem.
+        let image = crate::provider_http::ProviderRetryAfterError::for_test(
+            404,
+            &[],
+            "No endpoints found that support image input",
+        );
+        let shown = with_provider_error_hint(&image);
+        assert!(shown.contains(IMAGE_INPUT_UNSUPPORTED_HINT), "{shown}");
+        assert!(!shown.contains("base_url"), "{shown}");
         let missing = crate::provider_http::ProviderRetryAfterError::for_test(
             404,
             &[],

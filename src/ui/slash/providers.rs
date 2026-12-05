@@ -627,6 +627,22 @@ pub(super) async fn apply_model(
             crossterm::style::Color::Yellow,
         );
     }
+    // Live images in the conversation are withheld from a text-only model by a
+    // request-time placeholder; the saved session keeps them.
+    #[cfg(feature = "multimodal")]
+    if crate::models_catalog::model_image_input(&ctx.session.provider, &new_model) == Some(false) {
+        let images = crate::agent::image_budget::count_images(
+            &crate::agent::runner::convert_history(ctx.session),
+        );
+        if images > 0 {
+            ctx.renderer.show_notice(
+                &format!(
+                    "this model has no image input: {images} image(s) in the conversation are replaced by a text placeholder in requests"
+                ),
+                crossterm::style::Color::Yellow,
+            );
+        }
+    }
 }
 
 async fn handle_provider(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {

@@ -19,6 +19,9 @@ pub(crate) struct Run {
     ledger: Option<Arc<Ledger>>,
     session_id: String,
     provider: String,
+    /// Name (never the value) of the environment variable a custom provider
+    /// reads its key from, for the 401/403 hint.
+    credential_env: Option<String>,
     model: String,
     pub(crate) prices: PriceSnapshot,
     /// Prompt-size premium for this model, applied per request in
@@ -63,6 +66,15 @@ fn preflight_enabled(cfg: &Config) -> bool {
     }
 }
 
+/// The `api_key_env` of the custom provider named `provider`, if any.
+fn credential_env_for(cfg: &Config, provider: &str) -> Option<String> {
+    cfg.custom_providers_map()
+        .get(provider)
+        .and_then(|custom| custom.api_key_env.as_deref())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
 impl Run {
     #[cfg(test)]
     pub(crate) fn fixture(
@@ -77,6 +89,7 @@ impl Run {
             ledger: Some(ledger),
             session_id: session_id.into(),
             provider: "openai".into(),
+            credential_env: None,
             model: "fixture".into(),
             prices,
             long_context: None,
@@ -196,6 +209,7 @@ impl Run {
             ledger,
             session_id: session.id.to_string(),
             provider: session.provider.to_string(),
+            credential_env: credential_env_for(cfg, &session.provider),
             model: session.model.to_string(),
             prices: PriceSnapshot::from_session(session, cfg),
             long_context: crate::pricing::LongContextPrices::for_model(
@@ -251,6 +265,7 @@ impl Run {
             ledger,
             session_id: session_id.into(),
             provider: provider.into(),
+            credential_env: credential_env_for(cfg, provider),
             model: model.into(),
             prices: PriceSnapshot::capture(None, Default::default(), false),
             long_context: None,
@@ -282,6 +297,7 @@ impl Run {
     ) -> Self {
         Self {
             provider: provider.into(),
+            credential_env: credential_env_for(cfg, provider),
             model: model.into(),
             prices: prices.with_cache_policy(cfg, model),
             long_context: crate::pricing::LongContextPrices::for_model(
@@ -365,6 +381,7 @@ impl Run {
         );
         let mut run = Self {
             provider: provider.into(),
+            credential_env: credential_env_for(cfg, provider),
             model: model.into(),
             long_context: crate::pricing::LongContextPrices::for_model(
                 provider,
@@ -438,9 +455,21 @@ impl Run {
         }
     }
     /// The accounting kind every request of this run records.
-    #[cfg_attr(not(any(feature = "hooks", feature = "acp")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "hooks", feature = "acp", feature = "multimodal")),
+        allow(dead_code)
+    )]
     pub(crate) fn provider_name(&self) -> &str {
         &self.provider
+    }
+    /// The model this run is accounted against.
+    #[cfg(feature = "multimodal")]
+    pub(crate) fn model_name(&self) -> &str {
+        &self.model
+    }
+    /// The environment variable a custom provider reads its key from.
+    pub(crate) fn credential_env(&self) -> Option<&str> {
+        self.credential_env.as_deref()
     }
     pub(crate) fn kind(&self) -> RequestKind {
         self.kind
@@ -461,6 +490,13 @@ impl Run {
                 .context(format!(
                     "cost tracking failed ({detail}), so a capped run cannot continue; no budget was necessarily spent ({BUDGET_STOP})"
                 )),
+            // The ledger holds no detail: the provider reported no usage for
+            // a request, so the cap cannot be enforced. Do not claim the USD
+            // budget is exhausted.
+            None if self.account.snapshot().tracking_error => anyhow::Error::from(BudgetStopped)
+                .context(
+                    "cost tracking incomplete: the provider reported no token usage (or no price is known) for a request, so the cap cannot be enforced (no budget was necessarily spent)",
+                ),
             _ => BudgetStopped.into(),
         }
     }
@@ -880,7 +916,15 @@ impl SdkRequest {
             return;
         }
         let observed = self.run.receipt(usage);
-        self.run.observe_receipt(&observed);
+        // A completion that reports no usage at all (an empty turn on some
+        // gateways) must not latch an unpriced receipt: under a cap that would
+        // refuse the next request at $0 spent. Settle it at the request's
+        // upper bound instead, like an interrupted stream.
+        let settled_at_bound =
+            !usage.has_values() && self.run.cap_required && self.guard.settle_estimate(&self.run);
+        if !settled_at_bound {
+            self.run.observe_receipt(&observed);
+        }
         let mut total = self
             .run
             .accepted_usage
@@ -1042,6 +1086,34 @@ impl StreamGuard {
     pub(crate) fn set_estimate(&self, usage: UsageDelta) {
         *self.estimate.lock().unwrap_or_else(|e| e.into_inner()) = Some(usage);
     }
+    /// Settles this request at its conservative upper bound (never more than
+    /// the bytes that arrived justify): the cap stays conservative (it never
+    /// assumed the request was free) and the session continues
+    /// (mini-agent-nvnkx.159). Returns whether an estimate was available.
+    fn settle_estimate(&self, run: &Run) -> bool {
+        let Some(mut bound) = self
+            .estimate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        let streamed = self
+            .streamed_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        bound.output_tokens = bound.output_tokens.min(streamed_output_tokens(streamed));
+        bound.total_tokens = bound.input_tokens.saturating_add(bound.output_tokens);
+        let lookup = {
+            let (target, id) = &*self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            target.clone().zip(id.clone())
+        };
+        run.observe_estimate_with_lookup(
+            bound,
+            lookup.map(|(target, id)| generation::Pending { target, id }),
+        );
+        true
+    }
     pub(crate) fn opened(&self) {
         self.opened
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1057,32 +1129,8 @@ impl Drop for StreamGuard {
             && !self.finished.load(std::sync::atomic::Ordering::Acquire)
             && let Some(run) = &self.run
         {
-            let estimate = self
-                .estimate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            match estimate {
-                // Settle the unfinished request at an upper bound: the cap
-                // stays conservative (it never assumed the request was free)
-                // and the session continues (mini-agent-nvnkx.159).
-                Some(mut bound) => {
-                    let streamed = self
-                        .streamed_bytes
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    bound.output_tokens = bound.output_tokens.min(streamed_output_tokens(streamed));
-                    bound.total_tokens = bound.input_tokens.saturating_add(bound.output_tokens);
-                    let lookup = {
-                        let (target, id) =
-                            &*self.generation.lock().unwrap_or_else(|e| e.into_inner());
-                        target.clone().zip(id.clone())
-                    };
-                    run.observe_estimate_with_lookup(
-                        bound,
-                        lookup.map(|(target, id)| generation::Pending { target, id }),
-                    )
-                }
-                None => run.account.tracking_failed(),
+            if !self.settle_estimate(run) {
+                run.account.tracking_failed();
             }
         }
     }
@@ -1309,5 +1357,55 @@ mod first_item_tests {
             "the unfinished request must still refuse a retry"
         );
         assert!(after, "an unknown outcome keeps tracking failed");
+    }
+
+    fn zero_usage_request(name: &str, estimate: bool) -> (Run, Arc<SdkRequest>) {
+        let root = crate::tests::OwnedTestDirectory::new(name);
+        let account = Account::new(name, Some(1.0), 0.0).unwrap();
+        let run = Run::fixture(
+            account,
+            Arc::new(Ledger::new(root.path())),
+            name,
+            PriceSnapshot::capture(Some((1.0, 2.0)), Default::default(), false),
+        );
+        let guard = StreamGuard::new(Some(run.clone()));
+        if estimate {
+            guard.set_estimate(UsageDelta {
+                input_tokens: 1_000,
+                output_tokens: 0,
+                total_tokens: 1_000,
+                ..Default::default()
+            });
+        }
+        guard.opened();
+        let request = Arc::new(SdkRequest {
+            guard,
+            run: run.clone(),
+            receipt: Default::default(),
+        });
+        (run, request)
+    }
+
+    // mini-agent-139nc: a completion with zero reported usage is settled at the
+    // request's upper bound, so the next request is still admitted.
+    #[tokio::test]
+    async fn zero_usage_completion_with_estimate_does_not_poison_cap() {
+        let (run, request) = zero_usage_request("zero-usage-estimate", true);
+        request.accept(UsageDelta::default());
+        run.flush().await;
+        assert!(!run.account.snapshot().tracking_error);
+        assert!(run.admit().is_ok(), "{:?}", run.admit());
+    }
+
+    #[tokio::test]
+    async fn zero_usage_completion_without_estimate_names_tracking_cause() {
+        let (run, request) = zero_usage_request("zero-usage-no-estimate", false);
+        request.accept(UsageDelta::default());
+        let error = run.admit().unwrap_err();
+        assert!(error.downcast_ref::<BudgetStopped>().is_some());
+        assert!(
+            format!("{error:#}").contains("reported no token usage"),
+            "{error:#}"
+        );
     }
 }
