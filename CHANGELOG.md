@@ -8,6 +8,7 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ### Added
 
+- macOS 27: the contained `js` tool and learned skills are available. macOS 27 joins the validated Seatbelt majors after the production-binary containment matrix, the native containment test and the named-FIFO regression passed on 27.2.1; assurance stays `DeprecatedBestEffort` and other majors stay unavailable (mini-agent-srs86).
 - Windows on ARM now has a native `mini-agent-windows-arm64.msi` (WiX, with the bundled `win32-arm64` VSIX), a `win32-arm64` VSIX candidate and a winget `arm64` installer entry; `MSI_SHA256SUMS` lists both MSIs (w4-arm64).
 
 ### Fixed

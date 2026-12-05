@@ -160,7 +160,7 @@ Feature parity comes from four things together—not from JavaScript alone:
 | JavaScript semantics and limits | QuickJS | QuickJS | QuickJS |
 | Typed file/fetch/process/proposal effects | Same broker contract | Same broker contract | Same broker contract |
 | Fresh runtime per request | Yes | Yes | Yes |
-| No ambient worker workspace, credentials, or network | Enforced empty-root `bwrap` profile | Deny-default Seatbelt one-time image on validated macOS 26 hosts | LPAC/AppContainer token, handle, and Job attestation |
+| No ambient worker workspace, credentials, or network | Enforced empty-root `bwrap` profile | Deny-default Seatbelt one-time image on validated macOS 26 and 27 hosts | LPAC/AppContainer token, handle, and Job attestation |
 | Uncontained production fallback | Never | Never | Never |
 
 The core JS feature contract is equal; high-authority operations remain available only when their
