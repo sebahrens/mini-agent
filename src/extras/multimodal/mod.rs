@@ -178,22 +178,23 @@ fn sniff_media(data: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Downscale an image attachment above the per-image user limit
-/// (`MAX_USER_IMAGE_BYTES`) instead of letting submission refuse it. Returns
-/// a note describing the resize, or `None` when the image already fits.
+/// Validate an image attachment and downscale it when it exceeds the per-image
+/// user limit (`MAX_USER_IMAGE_BYTES`) or the 2000 px long edge, instead of
+/// letting submission refuse it. The image is fully decoded once, so a
+/// truncated or corrupt file is an error here, before any request. Returns a
+/// note describing the resize, or `None` when the image already fits.
 /// Non-image attachments are untouched.
 pub fn fit_image_attachment(attachment: &mut MediaAttachment) -> Result<Option<String>, String> {
     let MediaAttachment::Image { data, mime, .. } = attachment else {
         return Ok(None);
     };
-    if data.len() <= crate::session::user::MAX_USER_IMAGE_BYTES {
-        return Ok(None);
-    }
-    let fitted = crate::agent::tools::image_fit::fit(
+    let Some(fitted) = crate::agent::tools::image_fit::fit_attachment(
         data,
         crate::session::user::MAX_USER_IMAGE_BYTES,
-        crate::agent::tools::read_image::MAX_IMAGE_SIDE,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let note = fitted.note();
     *mime = fitted.format.mime().to_owned();
     *data = fitted.data;
@@ -566,6 +567,49 @@ mod tests {
             Some(mime.as_str())
         );
         assert_eq!(super::fit_image_attachment(&mut attachment).unwrap(), None);
+    }
+
+    fn image(data: Vec<u8>) -> MediaAttachment {
+        MediaAttachment::Image {
+            path: "a.png".into(),
+            data,
+            mime: "image/png".into(),
+            clipboard: None,
+        }
+    }
+
+    /// mini-agent-quaxr: a small-on-disk but huge-in-pixels image is shrunk.
+    #[test]
+    fn fit_image_attachment_downscales_by_pixels_not_bytes() {
+        let flat = image::RgbImage::from_pixel(9000, 300, image::Rgb([5, 5, 5]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(flat)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png.len() < crate::session::user::MAX_USER_IMAGE_BYTES);
+        let mut attachment = image(png);
+        let note = super::fit_image_attachment(&mut attachment)
+            .unwrap()
+            .unwrap();
+        assert!(
+            note.starts_with("resized from 9000 x 300 to 2000 x "),
+            "{note}"
+        );
+    }
+
+    /// mini-agent-b32ii: truncated and valid images.
+    #[test]
+    fn truncated_png_is_rejected_locally_and_valid_png_passes_unchanged() {
+        let full = crate::agent::tools::image_fit::tests::noisy_png(64, 64);
+        let mut truncated = image(full[..full.len() / 3].to_vec());
+        let error = super::fit_image_attachment(&mut truncated).unwrap_err();
+        assert!(error.contains("could not be decoded"), "{error}");
+        let mut valid = image(full.clone());
+        assert_eq!(super::fit_image_attachment(&mut valid).unwrap(), None);
+        let MediaAttachment::Image { data, .. } = &valid else {
+            unreachable!()
+        };
+        assert_eq!(data, &full);
     }
 }
 

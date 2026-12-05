@@ -3950,7 +3950,7 @@ fn fit_oversized_image(encoded: &str, declared: &str) -> Result<(String, String)
     })?;
     crate::extras::multimodal::fit_image_attachment(&mut attachment).map_err(|error| {
         format!(
-            "image of {size} exceeds the {} MiB limit and could not be resized: {error}",
+            "image of {size} could not be validated or resized to the {} MiB limit: {error}",
             limit / MIB
         )
     })?;

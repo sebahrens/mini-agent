@@ -2,9 +2,10 @@
 //!
 //! Used by image reads and user attachments so a Retina screenshot or phone
 //! photo is resized instead of refused. Decoding is bounded (side and
-//! allocation limits) and only happens for oversized input; images already
-//! inside the limits are passed through byte-for-byte. A refusal remains only
-//! for undecodable or unsupported data.
+//! allocation limits). Image reads pass in-limits images through byte-for-byte
+//! without decoding; user attachments are always decoded once so a truncated
+//! or corrupt file fails locally. A refusal remains only for undecodable or
+//! unsupported data.
 
 use std::io::Cursor;
 
@@ -95,10 +96,9 @@ fn encode(image: &image::DynamicImage, png: bool) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decode `bytes` and downscale/re-encode it until it is at most `max_bytes`
-/// and no side exceeds `max_side` (and [`FIT_LONG_EDGE`]). Images with
-/// transparency stay PNG while that fits; others become JPEG.
-pub(crate) fn fit(bytes: &[u8], max_bytes: usize, max_side: u32) -> Result<Fitted, String> {
+/// Decode `bytes` fully (bounded by the side and allocation limits), baking
+/// in the EXIF orientation. A GIF decodes its first frame only.
+fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let format = ImageFormat::from_magic(bytes)
         .ok_or("Unsupported image format; use PNG, JPEG, GIF or WebP")?;
     if bytes.len() > MAX_FIT_INPUT_BYTES {
@@ -113,9 +113,7 @@ pub(crate) fn fit(bytes: &[u8], max_bytes: usize, max_side: u32) -> Result<Fitte
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|error| format!("Image could not be decoded for resizing: {error}"))?;
+    let mut decoder = reader.into_decoder().map_err(undecodable)?;
     // Re-encoding drops EXIF, so bake the stored orientation into the pixels
     // or a sideways phone photo would reach the model rotated.
     let orientation = decoder
@@ -131,9 +129,40 @@ pub(crate) fn fit(bytes: &[u8], max_bytes: usize, max_side: u32) -> Result<Fitte
             MAX_DECODE_ALLOC / (1024 * 1024)
         ));
     }
-    let mut decoded = image::DynamicImage::from_decoder(decoder)
-        .map_err(|error| format!("Image could not be decoded for resizing: {error}"))?;
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(undecodable)?;
     decoded.apply_orientation(orientation);
+    Ok(decoded)
+}
+
+fn undecodable(error: image::ImageError) -> String {
+    format!("image could not be decoded: {error} (the file looks truncated or corrupt)")
+}
+
+/// Validate and, when needed, shrink a user attachment (`-i`, `/add`, paste,
+/// ACP). The image is always fully decoded once, so a truncated or corrupt
+/// file fails locally instead of as a billed provider error. `Ok(None)` keeps
+/// the original bytes: they are valid, at most `max_bytes`, and the long edge
+/// is within [`FIT_LONG_EDGE`]; otherwise the image is downscaled to fit.
+pub(crate) fn fit_attachment(bytes: &[u8], max_bytes: usize) -> Result<Option<Fitted>, String> {
+    let decoded = decode(bytes)?;
+    if bytes.len() <= max_bytes && decoded.width().max(decoded.height()) <= FIT_LONG_EDGE {
+        return Ok(None);
+    }
+    fit_decoded(&decoded, max_bytes, super::read_image::MAX_IMAGE_SIDE).map(Some)
+}
+
+/// Decode `bytes` and downscale/re-encode it until it is at most `max_bytes`
+/// and no side exceeds `max_side` (and [`FIT_LONG_EDGE`]). Images with
+/// transparency stay PNG while that fits; others become JPEG.
+pub(crate) fn fit(bytes: &[u8], max_bytes: usize, max_side: u32) -> Result<Fitted, String> {
+    fit_decoded(&decode(bytes)?, max_bytes, max_side)
+}
+
+fn fit_decoded(
+    decoded: &image::DynamicImage,
+    max_bytes: usize,
+    max_side: u32,
+) -> Result<Fitted, String> {
     let (original_width, original_height) = (decoded.width(), decoded.height());
     let has_alpha = decoded.color().has_alpha();
     let mut long_edge = FIT_LONG_EDGE
@@ -318,5 +347,37 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("Unsupported")
         );
+    }
+
+    /// mini-agent-quaxr: a flat image is tiny on disk but far past the long
+    /// edge; it must be downscaled by pixels, not only by bytes.
+    #[test]
+    fn fit_attachment_downscales_wide_low_byte_png() {
+        let flat = image::RgbImage::from_pixel(4000, 100, image::Rgb([9, 9, 9]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(flat)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png.len() < 1024 * 1024);
+        let fitted = fit_attachment(&png, 2 * 1024 * 1024).unwrap().unwrap();
+        assert_eq!(fitted.width.max(fitted.height), FIT_LONG_EDGE);
+        assert!(fitted.data.len() <= 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn fit_attachment_passes_small_image_through() {
+        assert!(
+            fit_attachment(&noisy_png(32, 32), 2 * 1024 * 1024)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// mini-agent-b32ii: valid signature and header, truncated pixel data.
+    #[test]
+    fn fit_attachment_rejects_truncated_png() {
+        let full = noisy_png(64, 64);
+        let error = fit_attachment(&full[..full.len() / 3], 2 * 1024 * 1024).unwrap_err();
+        assert!(error.contains("could not be decoded"), "{error}");
     }
 }
