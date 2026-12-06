@@ -1375,23 +1375,61 @@ async fn settle_check(
     }
     match settled {
         Err(ToolError::Msg(message)) if crate::print::headless_surface() => {
-            Err(ToolError::Msg(headless_denial_remedy(&message, tool)))
+            let state = {
+                let guard = perm.lock().unwrap_or_else(|e| e.into_inner());
+                DenialModeState {
+                    mode: guard.mode().to_string(),
+                    allow_rules_apply: guard.allow_rules_apply(),
+                    narrowed_by_prompt: guard.mode_narrowed_by_prompt(),
+                }
+            };
+            Err(ToolError::Msg(headless_denial_remedy(
+                &message, tool, &state,
+            )))
         }
         other => other,
     }
 }
 
+/// The slice of checker state the headless denial advice depends on.
+struct DenialModeState {
+    /// Display name of the active mode (for example `readonly`).
+    mode: String,
+    /// Whether allow rules apply in the active mode (`permission-modes`).
+    allow_rules_apply: bool,
+    /// Whether a prompt `%%mode=` directive narrowed the user's mode.
+    narrowed_by_prompt: bool,
+}
+
 /// Names the command-line flags that would allow a refused call in a
 /// headless run, where the TUI's slash commands do not exist
 /// (mini-agent-5495j, mini-agent-j0ea2). The denial itself is unchanged; only
-/// the advice differs by surface.
-fn headless_denial_remedy(message: &str, tool: &str) -> String {
+/// the advice differs by surface and by whether allow rules apply in the mode
+/// (mini-agent-lktxy).
+fn headless_denial_remedy(message: &str, tool: &str, state: &DenialModeState) -> String {
     const SLASH_HINT: &str = " (change the mode with /mode, or see /permissions)";
     if let Some(head) = message.strip_suffix(SLASH_HINT) {
-        return format!(
-            "{head} (rerun with a permissive mode flag: --guarded, --accept-all or --yolo; \
-             --accept-all still asks for shell and web; or add --allow {tool}:PATTERN)"
-        );
+        let mode = &state.mode;
+        let allow = if state.allow_rules_apply {
+            format!("or add --allow {tool}:PATTERN")
+        } else {
+            format!(
+                "--allow rules do not apply in {mode} mode; add {mode} to the permission-modes \
+                 setting to change that"
+            )
+        };
+        let advice = if state.narrowed_by_prompt {
+            format!(
+                "{mode} mode was set by the active prompt's %%mode= directive and a mode flag \
+                 cannot widen it; edit the prompt or choose another prompt; {allow}"
+            )
+        } else {
+            format!(
+                "rerun with a permissive mode flag: --guarded, --accept-all or --yolo; \
+                 --accept-all still asks for shell and web; {allow}"
+            )
+        };
+        return format!("{head} ({advice})");
     }
     if message.starts_with("Permission denied (non-interactive mode)") {
         let rule = if tool == "shell" || tool == "bash" {
@@ -2120,26 +2158,73 @@ mod read_tracker_index_tests {
 
 #[cfg(test)]
 mod headless_remedy_tests {
-    use super::headless_denial_remedy;
+    use super::{DenialModeState, headless_denial_remedy};
+
+    const DENIED: &str = "Permission denied: Blocked by permission rules: readonly mode does not allow web_fetch (change the mode with /mode, or see /permissions)";
+
+    fn state(allow_rules_apply: bool, narrowed_by_prompt: bool) -> DenialModeState {
+        DenialModeState {
+            mode: "readonly".to_string(),
+            allow_rules_apply,
+            narrowed_by_prompt,
+        }
+    }
 
     #[test]
-    fn denials_name_flags_not_slash_commands() {
-        let readonly = headless_denial_remedy(
-            "Permission denied: Blocked by permission rules: readonly mode does not allow shell (change the mode with /mode, or see /permissions)",
-            "shell",
-        );
+    fn mode_applying_rules_suggests_allow() {
+        let text = headless_denial_remedy(DENIED, "web_fetch", &state(true, false));
         assert!(
-            readonly.contains("--yolo") && !readonly.contains("/mode"),
-            "{readonly}"
+            text.contains("--yolo")
+                && text.contains("--allow web_fetch:PATTERN")
+                && !text.contains("/mode")
+                && !text.contains("do not apply"),
+            "{text}"
         );
+    }
+
+    #[test]
+    fn mode_without_rules_names_permission_modes() {
+        let text = headless_denial_remedy(DENIED, "web_fetch", &state(false, false));
+        assert!(
+            text.contains("--yolo")
+                && text.contains("--allow rules do not apply in readonly mode")
+                && text.contains("add readonly to the permission-modes setting")
+                && !text.contains("--allow web_fetch:PATTERN"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn prompt_narrowed_mode_says_flag_cannot_widen() {
+        let text = headless_denial_remedy(DENIED, "web_fetch", &state(false, true));
+        assert!(
+            text.contains("%%mode= directive")
+                && text.contains("cannot widen it")
+                && text.contains("add readonly to the permission-modes setting")
+                && !text.contains("rerun with a permissive mode flag"),
+            "{text}"
+        );
+        let text = headless_denial_remedy(DENIED, "web_fetch", &state(true, true));
+        assert!(
+            text.contains("cannot widen it") && text.contains("--allow web_fetch:PATTERN"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn non_interactive_and_other_messages_unchanged() {
         let ask = headless_denial_remedy(
             "Permission denied (non-interactive mode); effective mode: standard; selected mode: standard; cause: mode policy",
             "shell",
+            &state(true, false),
         );
         assert!(
             ask.contains("--yolo") && ask.contains("--allow-prefix"),
             "{ask}"
         );
-        assert_eq!(headless_denial_remedy("other", "edit"), "other");
+        assert_eq!(
+            headless_denial_remedy("other", "edit", &state(true, false)),
+            "other"
+        );
     }
 }

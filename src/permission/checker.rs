@@ -2905,6 +2905,18 @@ impl PermissionChecker {
         self.mode
     }
 
+    /// Whether configured and CLI allow rules apply in the active mode (it is
+    /// listed in `permission-modes`, or is yolo).
+    pub(crate) fn allow_rules_apply(&self) -> bool {
+        self.apply_rules()
+    }
+
+    /// Whether a prompt `%%mode=` directive narrowed the active mode below the
+    /// mode the user selected, so a mode flag alone cannot widen it.
+    pub(crate) fn mode_narrowed_by_prompt(&self) -> bool {
+        self.mode != self.user_mode
+    }
+
     pub(crate) fn user_mode(&self) -> SecurityMode {
         self.user_mode
     }
