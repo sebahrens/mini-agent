@@ -27,10 +27,11 @@ def validate(root: Path) -> list[str]:
     project_path = windows / "installer.wixproj"
     source_path = windows / "mini-agent.wxs"
     helper_path = windows / "install-vscode-extension.cmd"
+    path_smoke_path = windows / "assert-msi-user-path.ps1"
     workflow_path = root / ".github/workflows/release.yml"
     ci_path = root / ".github/workflows/ci.yml"
 
-    for path in (project_path, source_path, helper_path, workflow_path, ci_path):
+    for path in (project_path, source_path, helper_path, path_smoke_path, workflow_path, ci_path):
         _require(errors, path.is_file(), f"required MSI file is missing: {path.relative_to(root)}")
     if errors:
         return errors
@@ -266,8 +267,6 @@ def validate(root: Path) -> list[str]:
         "mini-agent-windows-arm64.msi",
         "& $installed --print-config",
         "startup/configuration smoke",
-        "PATH smoke: bare-name resolution",
-        "PATH smoke: uninstall removed the entry",
     ):
         _require(errors, fragment in workflow, f"release workflow is missing MSI gate {fragment!r}")
     _require(
@@ -289,6 +288,7 @@ def validate(root: Path) -> list[str]:
         "-p:ThirdPartyLicensesPath=$thirdPartyLicenses",
         "Start-Process msiexec.exe",
         "-Wait -PassThru",
+        "./packaging/windows/test-msi-user-path.ps1",
     ):
         _require(errors, fragment in ci, f"CI workflow is missing MSI gate {fragment!r}")
     _require(
@@ -296,6 +296,26 @@ def validate(root: Path) -> list[str]:
         ci.count("Start-Process msiexec.exe") >= 2 and ci.count("-Wait -PassThru") >= 2,
         "CI workflow must wait for install and uninstall and capture both exit codes",
     )
+
+    for workflow_name, text in (("CI", ci), ("release", workflow)):
+        lines = {line.strip() for line in text.splitlines()}
+        for command in (
+            ". ./packaging/windows/assert-msi-user-path.ps1",
+            "Assert-MsiUserPath -Installed $installed",
+            "Assert-MsiUserPath -Installed $installed -Uninstalled",
+        ):
+            _require(errors, command in lines, f"{workflow_name} workflow is missing MSI PATH check {command!r}")
+
+    path_smoke = path_smoke_path.read_text(encoding="utf-8")
+    for fragment in (
+        "[Environment]::GetEnvironmentVariable('Path', 'User')",
+        "Test-MsiPathContainsDirectory $userPath $directory",
+        "if ($Uninstalled)",
+        "& pwsh -NoProfile -Command",
+        "Get-Command mini-agent.exe -CommandType Application -ErrorAction Stop",
+        "$resolved -ne $Installed",
+    ):
+        _require(errors, fragment in path_smoke, f"shared MSI PATH smoke is missing {fragment!r}")
 
     return errors
 

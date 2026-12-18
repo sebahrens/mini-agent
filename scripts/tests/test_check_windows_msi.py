@@ -48,6 +48,30 @@ class WindowsMsiPolicyTests(unittest.TestCase):
 
             self.assertTrue(any("msiexec.exe" in error for error in errors))
 
+    def test_ci_and_release_must_check_the_same_persisted_user_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
+            workflows = root / ".github/workflows"
+            workflows.mkdir(parents=True)
+            for workflow in ("ci.yml", "release.yml"):
+                shutil.copy(REPOSITORY / ".github/workflows" / workflow, workflows)
+
+            for name, command, expected in (
+                ("ci.yml", "Assert-MsiUserPath -Installed $installed -Uninstalled", "CI"),
+                ("release.yml", "Assert-MsiUserPath -Installed $installed\n", "release"),
+            ):
+                with self.subTest(workflow=name):
+                    workflow = workflows / name
+                    original = workflow.read_text(encoding="utf-8")
+                    workflow.write_text(original.replace(command, "# PATH check removed\n", 1), encoding="utf-8")
+                    errors = check_windows_msi.validate(root)
+                    self.assertTrue(
+                        any(f"{expected} workflow is missing MSI PATH check" in error for error in errors),
+                        errors,
+                    )
+                    workflow.write_text(original, encoding="utf-8")
+
     def test_payload_files_require_separate_auto_guid_components(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

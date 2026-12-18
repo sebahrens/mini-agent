@@ -79,6 +79,6 @@ The package adds its install directory to `PATH` so a new shell resolves `mini-a
 per-user install appends `%LOCALAPPDATA%\Programs\mini-agent` to the user `PATH`; an `ALLUSERS=1`
 install appends `%ProgramFiles%\mini-agent` to the system `PATH`. The entry is removed on
 uninstall (`Permanent="no"`). Two components own the entries (`PathUserComponent`,
-`PathMachineComponent`), selected by the `ALLUSERS` property, and the release smoke resolves
-`mini-agent.exe` by bare name from the registry `PATH` after install and checks the entry is gone
-after uninstall. A shell that was already open keeps its old `PATH`.
+`PathMachineComponent`), selected by the `ALLUSERS` property. Both the CI fixture and release
+smokes resolve `mini-agent.exe` by bare name using the persisted `PATH` after install and check
+that the user entry is gone after uninstall. A shell that was already open keeps its old `PATH`.

@@ -828,6 +828,7 @@ jobs:
       - name: Quiet install, smoke, and uninstall
         shell: pwsh
         run: |
+          . ./packaging/windows/assert-msi-user-path.ps1
           $msi = (Resolve-Path "msi-output/mini-agent-windows-$env:MSI_ARCH.msi").Path
           $installLog = Join-Path $env:RUNNER_TEMP mini-agent-msi-install.log
           $installResult = Start-Process msiexec.exe `
@@ -851,16 +852,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "installed MSI binary failed its startup/configuration smoke"
           }
-          # PATH smoke: bare-name resolution from the persisted user PATH, as a new shell sees it.
-          $installDir = Split-Path $installed
-          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (-not (($userPath -split ';') -contains $installDir)) {
-            throw "PATH smoke: bare-name resolution failed, user PATH lacks $installDir"
-          }
-          $fresh = (& pwsh -NoProfile -Command "`$env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine'); (Get-Command mini-agent.exe -ErrorAction Stop).Source")
-          if ($LASTEXITCODE -ne 0 -or $fresh -ne $installed) {
-            throw "PATH smoke: bare-name resolution returned '$fresh', expected $installed"
-          }
+          Assert-MsiUserPath -Installed $installed
           $uninstallResult = Start-Process msiexec.exe `
             -ArgumentList "/x `"$msi`" /quiet /norestart" `
             -Wait -PassThru
@@ -868,10 +860,7 @@ jobs:
             throw "MSI uninstall failed with exit code $($uninstallResult.ExitCode)"
           }
           if (Test-Path $installed) { throw "MSI uninstall left the installed binary behind" }
-          $userPathAfter = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPathAfter -split ';') -contains $installDir) {
-            throw "PATH smoke: uninstall removed the entry check failed, user PATH still has $installDir"
-          }
+          Assert-MsiUserPath -Installed $installed -Uninstalled
 
       - name: Upload Windows installer
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
