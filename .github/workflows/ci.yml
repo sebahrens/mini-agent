@@ -27,10 +27,9 @@ on:
   # dispatch; they are skipped on branch pushes and pull requests. The native
   # Linux gate (linux-sandbox-policy) is the only per-push coverage of
   # Linux-only changes and runs on full and test scopes, plus drift/tag events.
-  # A tag run still requires every
-  # gate: scripts/ci_success.py accepts their `skipped` result only for
-  # branch-push and pull-request events, and release.yml requires the tag
-  # run's ci-success.
+  # Tag pushes still require fresh native containment and dependency checks.
+  # The ordinary test and Clippy matrices can reuse recent successful main
+  # results for the exact commit. Release requires the tag run's ci-success.
   # The weekly run is drift detection: nothing in the repository changed, so
   # it re-runs only what a hosted-runner image, toolchain or advisory update
   # can break on its own. That is dependency-policy (fresh advisories and
@@ -160,6 +159,7 @@ jobs:
           python3 -m unittest
           scripts.tests.test_phase6_ci_workflow
           scripts.tests.test_phase6_macos_evidence
+          scripts.tests.test_tag_ci_evidence
 
       - name: Test harness evaluation CI policy
         run: python3 -m unittest scripts.tests.test_harness_eval_ci scripts.tests.test_gym
@@ -430,9 +430,30 @@ jobs:
           npm run package:linux-x64
           npm run sbom
 
+  tag-ci-evidence:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      test_evidence: ${{ steps.lookup.outputs.test_evidence }}
+      clippy_evidence: ${{ steps.lookup.outputs.clippy_evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look up complete exact-commit main matrix results
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/tag_ci_evidence.py
+
   clippy:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
-    needs: changes
+    if: always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps' && (needs.tag-ci-evidence.result != 'success' || needs.tag-ci-evidence.outputs.clippy_evidence == '')
+    needs: [changes, tag-ci-evidence]
     strategy:
       fail-fast: false
       matrix:
@@ -507,6 +528,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run Clippy (${{ matrix.features }})
+        id: run-clippy
         if: steps.fp.outputs.skip != 'true'
         # Every supported row is strict, including tests. Deliberately retained
         # feedback actor variants have individual, conditional lint expectations
@@ -522,9 +544,15 @@ jobs:
           classes: production+tests
           key: ${{ steps.fp.outputs.key }}
 
+      # Only a main push that ran the real row can be evidence for a later tag.
+      - name: Record exact main CI evidence
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fp.outputs.skip == 'false' && steps.run-clippy.conclusion == 'success'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
   test:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
-    needs: changes
+    if: always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps' && (needs.tag-ci-evidence.result != 'success' || needs.tag-ci-evidence.outputs.test_evidence == '')
+    needs: [changes, tag-ci-evidence]
     strategy:
       fail-fast: false
       matrix:
@@ -667,6 +695,7 @@ jobs:
         run: echo 'RUST_MIN_STACK=8388608' >> "$GITHUB_ENV"
 
       - name: Test (${{ matrix.features }}) on Linux
+        id: test-linux
         if: matrix.os != 'macos-latest' && steps.fp.outputs.skip != 'true'
         run: >-
           cargo test --locked ${{ matrix.features }} --
@@ -674,6 +703,7 @@ jobs:
           --skip extras::js::tests::skill_runtime_binding
 
       - name: Test (${{ matrix.features }}) on macOS with process-global worker isolation
+        id: test-macos
         if: matrix.os == 'macos-latest' && steps.fp.outputs.skip != 'true'
         run: >-
           cargo test --locked ${{ matrix.features }} -- --test-threads=1
@@ -728,6 +758,12 @@ jobs:
           job: test
           classes: production+tests
           key: ${{ steps.fp.outputs.key }}
+
+      # Only a main push that ran the real row can be evidence for a later tag.
+      - name: Record exact main CI evidence
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fp.outputs.skip == 'false' && (steps.test-linux.conclusion == 'success' || steps.test-macos.conclusion == 'success')
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
   # The local ONNX/BGE embedding backend and the complete feature union run on
   # Linux, where ort-sys publishes a supported runtime artifact. The union is
@@ -3584,6 +3620,7 @@ jobs:
       - harness-regression
       - package-compliance-smoke
       - vscode
+      - tag-ci-evidence
       - clippy
       - test
       - all-features

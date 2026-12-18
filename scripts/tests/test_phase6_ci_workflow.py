@@ -337,6 +337,9 @@ class Phase6CiWorkflowTests(unittest.TestCase):
                     # and reports code=true for the general-sandbox dispatch.
                     self.assertNotIn("inputs.scope", condition)
                     continue
+                if job == "tag-ci-evidence":
+                    self.assertIn("github.event_name == 'push'", condition)
+                    continue
                 # Parse the expression rather than substring-match it:
                 # `a && b || c` contains the right words but means
                 # `(a && b) || c` (mini-agent-6ap52, dependency-policy).
@@ -708,10 +711,10 @@ class Phase6CiWorkflowTests(unittest.TestCase):
             with self.subTest(job=job):
                 condition = job_body(self.workflow, job).splitlines()[0].strip()
                 self.assertIn(self.HEAVY_TERM, top_level_split(condition[len("if: "):], "&&"))
-        # Everything else, including the native Linux containment gate, keeps
-        # running on every push and pull request.
+        # The release evidence lookup is tag-only. Ordinary CI, including
+        # native Linux containment, keeps its existing fast-event coverage.
         for job in workflow_jobs(self.workflow):
-            if job in self.HEAVY_GATES:
+            if job in (*self.HEAVY_GATES, "tag-ci-evidence"):
                 continue
             with self.subTest(light=job):
                 condition = job_body(self.workflow, job).splitlines()[0].strip()
@@ -1106,7 +1109,9 @@ class Phase6CiWorkflowTests(unittest.TestCase):
         for job in jobs:
             condition = job_body(self.workflow, job).splitlines()[0].strip()
             with self.subTest(job=job):
-                if job in drift_jobs:
+                if job == "tag-ci-evidence":
+                    self.assertIn("github.event_name == 'push'", condition)
+                elif job in drift_jobs:
                     self.assertNotIn("'schedule'", condition)
                 else:
                     self.assertTrue(condition.startswith("if: "), condition)
@@ -1392,6 +1397,69 @@ class CiSuccessAggregateTests(unittest.TestCase):
         self.assertNotIn("'push'", condition)
         self.assertNotIn("'pull_request'", condition)
 
+    def test_only_ordinary_matrices_depend_on_tag_evidence(self) -> None:
+        resolver = job_body(self.workflow, "tag-ci-evidence")
+        self.assertEqual(
+            "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+            resolver.splitlines()[0].strip(),
+        )
+        self.assertIn("      actions: read", resolver)
+        self.assertIn("      contents: read", resolver)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", resolver)
+        self.assertIn("python3 scripts/tag_ci_evidence.py", resolver)
+        for job in set(self.jobs) - {"tag-ci-evidence", "test", "clippy", "ci-success"}:
+            self.assertNotIn("tag-ci-evidence", job_body(self.workflow, job), job)
+        for family in ("test", "clippy"):
+            body = job_body(self.workflow, family)
+            condition = body.splitlines()[0]
+            self.assertIn("always() && !cancelled()", condition)
+            self.assertIn("needs.changes.result == 'success'", condition)
+            self.assertIn(
+                f"(needs.tag-ci-evidence.result != 'success' || needs.tag-ci-evidence.outputs.{family}_evidence == '')",
+                condition,
+            )
+            self.assertIn("    needs: [changes, tag-ci-evidence]", body)
+            marker = body.split("name: Record exact main CI evidence", 1)[1]
+            self.assertNotIn("- name:", marker)
+            for fragment in (
+                "success()",
+                "github.event_name == 'push'",
+                "github.ref == 'refs/heads/main'",
+                "steps.fp.outputs.skip == 'false'",
+                'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+            ):
+                self.assertIn(fragment, marker)
+            actual_steps = ("test-linux", "test-macos") if family == "test" else ("run-clippy",)
+            for step in actual_steps:
+                self.assertIn(f"steps.{step}.conclusion == 'success'", marker)
+
+    def test_tag_evidence_registry_matches_workflow_matrix(self) -> None:
+        from scripts.tag_ci_evidence import EXPECTED_ROWS
+
+        tests = job_body(self.workflow, "test")
+        test_features = Phase6CiWorkflowTests.matrix_features(tests)
+        clippy_features = Phase6CiWorkflowTests.matrix_features(job_body(self.workflow, "clippy"))
+        exclusions = set(re.findall(
+            r'(?m)^          - os: macos-latest\n            features: "([^"]*)"$', tests
+        ))
+        self.assertEqual(
+            set(EXPECTED_ROWS["clippy"].values()), {"ubuntu-latest"}
+        )
+        self.assertEqual(
+            EXPECTED_ROWS["clippy"],
+            {f"clippy ({features})" if features else "clippy": "ubuntu-latest"
+             for features in clippy_features},
+        )
+        self.assertEqual(
+            EXPECTED_ROWS["test"],
+            {
+                (f"test ({runner}, {features})" if features else f"test ({runner})"): runner
+                for runner in ("ubuntu-latest", "macos-latest")
+                for features in test_features
+                if runner == "ubuntu-latest" or features not in exclusions
+            },
+        )
+
     def test_ci_success_delegates_to_the_tested_result_policy(self) -> None:
         self.assertIn("CI_NEEDS_JSON: ${{ toJSON(needs) }}", self.body)
         self.assertIn('python3 scripts/ci_success.py --event "$GITHUB_EVENT_NAME"', self.body)
@@ -1462,6 +1530,57 @@ class CiSuccessPolicyTests(unittest.TestCase):
         from scripts import ci_success
 
         return ci_success.evaluate(needs, event, ref)
+
+    def test_tag_skip_needs_complete_exact_commit_evidence_for_each_family(self) -> None:
+        from scripts import ci_success
+        from scripts.tag_ci_evidence import EXPECTED_ROWS
+
+        sha = "a" * 40
+        ref = "refs/tags/v1.2.3"
+        proof = {
+            "sha": sha, "run_id": 100, "run_attempt": 1,
+            "job_ids": list(range(1, len(EXPECTED_ROWS["test"]) + 1)),
+        }
+        needs = self.needs("true", test="skipped")
+        needs["changes"]["outputs"].update(scope="code", full="true")
+        needs["tag-ci-evidence"] = {
+            "result": "success", "outputs": {"test_evidence": json.dumps(proof)}
+        }
+        self.assertEqual([], ci_success.evaluate(needs, "push", ref, sha))
+        self.assertEqual(
+            ["test finished with 'skipped'"],
+            ci_success.evaluate(needs, "push", "refs/heads/main", sha),
+        )
+        self.assertEqual(
+            ["test finished with 'skipped'"], ci_success.evaluate(needs, "push", ref, "b" * 40)
+        )
+        for overridden in (
+            {"run_attempt": 2}, {"run_id": True}, {"job_ids": [1]}, {"job_ids": [1] * len(proof["job_ids"])},
+        ):
+            with self.subTest(overridden=overridden):
+                needs["tag-ci-evidence"]["outputs"]["test_evidence"] = json.dumps(proof | overridden)
+                self.assertEqual(
+                    ["test finished with 'skipped'"], ci_success.evaluate(needs, "push", ref, sha)
+                )
+        needs["tag-ci-evidence"]["outputs"]["test_evidence"] = json.dumps(proof)
+        needs["windows-msi"]["result"] = "skipped"
+        self.assertEqual(
+            ["windows-msi finished with 'skipped'"], ci_success.evaluate(needs, "push", ref, sha)
+        )
+        needs["changes"]["outputs"]["full"] = "false"
+        self.assertIn("test finished with 'skipped'", ci_success.evaluate(needs, "push", ref, sha))
+
+    def test_resolver_error_requires_both_matrices_to_run_fresh(self) -> None:
+        ref = "refs/tags/v1.2.3"
+        needs = self.needs("true", tag_ci_evidence="failure")
+        self.assertEqual([], self.evaluate_ref(needs, "push", ref))
+        needs["clippy"]["result"] = "skipped"
+        self.assertEqual(
+            ["clippy finished with 'skipped'", "tag-ci-evidence finished with 'failure'"],
+            self.evaluate_ref(needs, "push", ref),
+        )
+        needs = self.needs("true", tag_ci_evidence="skipped")
+        self.assertEqual([], self.evaluate_ref(needs, "pull_request", "refs/pull/1/merge"))
 
     def test_documentation_only_change_accepts_skipped_matrix(self) -> None:
         self.assertEqual([], self.evaluate(self.needs("false")))

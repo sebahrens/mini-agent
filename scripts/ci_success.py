@@ -19,21 +19,25 @@ job by design:
 
 The heavy native Phase 6 gates (HEAVY_GATES) run only for tag pushes, manual
 dispatch and the weekly schedule, so on pull requests and branch pushes their
-`skipped` result is accepted by design; on a tag push or dispatch they must
-succeed like every other job, which keeps the release's CI evidence complete.
+`skipped` result is accepted by design. A tag push or dispatch requires fresh
+successful results for these native gates.
 
 Pull requests also drop the non-default macOS `test` rows and the macOS
 `parallel-test-smoke` run from the job matrices (workflow `exclude` entries
 keyed on the event), so those jobs report a plain `success` for the rows that
-exist; nothing here needs to accept a skip for them. Pushes to main, tags and
-dispatch still run every row.
+exist. Full main pushes and dispatches run these matrices with every row.
+Tag CI runs every row of an ordinary matrix when exact-commit evidence is
+unavailable.
 
 For a full code scope, every applicable gating job must succeed, including
 `harness-regression` on branch pushes. The explicit test-scope and heavy-gate
 exceptions above apply alongside the explicit VS Code devDependency scope.
 That scope retains the Linux VSIX and SBOM, native Windows fixtures, and
 Corresponding Source assembly on branch pushes and pull requests.
-`failure` and `cancelled` are never accepted.
+A release tag can reuse the resolved result of the ordinary test or Clippy
+matrix for the same commit. A failed lookup job is accepted only when both
+ordinary matrices succeed on the tag. Fresh tag-only checks and unrelated jobs
+follow their usual policy. `cancelled` is never accepted.
 """
 
 from __future__ import annotations
@@ -47,8 +51,10 @@ from typing import Any
 
 if __package__:
     from .ci_scope import VSCODE_SCOPE
+    from .tag_ci_evidence import valid_evidence
 else:
     from ci_scope import VSCODE_SCOPE
+    from tag_ci_evidence import valid_evidence
 
 # Jobs that must succeed on every event ci-success runs for.
 ALWAYS_REQUIRED = ("changes", "fmt")
@@ -123,7 +129,7 @@ def heavy_gates_skipped_by_design(event: str, ref: str) -> bool:
     return event == "push" and not ref.startswith("refs/tags/")
 
 
-def evaluate(needs: dict[str, Any], event: str, ref: str = "") -> list[str]:
+def evaluate(needs: dict[str, Any], event: str, ref: str = "", sha: str = "") -> list[str]:
     """Return one error per job whose result does not satisfy the gate."""
 
     errors: list[str] = []
@@ -158,12 +164,34 @@ def evaluate(needs: dict[str, Any], event: str, ref: str = "") -> list[str]:
             if job not in needs:
                 errors.append(f"ci-success must depend on {job} for VS Code devDependency scope")
 
+    release_tag = event == "push" and ref.startswith("refs/tags/v")
+    evidence = needs.get("tag-ci-evidence") or {}
+    evidence_outputs = evidence.get("outputs") or {}
+    matrix_families = ("test", "clippy")
+    fresh_matrices = all(needs.get(job, {}).get("result") == "success" for job in matrix_families)
+    allow_evidence = (
+        release_tag
+        and changes.get("result") == "success"
+        and code == "true"
+        and outputs.get("full") == "true"
+        and scope == "code"
+        and evidence.get("result") == "success"
+    )
+
     for job in sorted(needs):
         entry = needs[job]
         result = entry.get("result") if isinstance(entry, dict) else None
         if result == "success":
             continue
-        if result == "skipped" and job not in ALWAYS_REQUIRED and not full_matrix:
+        if job == "tag-ci-evidence":
+            if (not release_tag and result == "skipped") or (
+                release_tag and fresh_matrices and result in ("failure", "skipped")
+            ):
+                continue
+        if result == "skipped" and job in matrix_families and allow_evidence:
+            if valid_evidence(evidence_outputs.get(f"{job}_evidence", ""), sha, job):
+                continue
+        if result == "skipped" and job not in ALWAYS_REQUIRED and not full_matrix and not release_tag:
             continue
         if result == "skipped" and job in HEAVY_GATES and fast_event:
             continue
@@ -200,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CI_NEEDS_JSON is not valid JSON: {error}", file=sys.stderr)
         return 2
 
-    errors = evaluate(needs, args.event, args.ref)
+    errors = evaluate(needs, args.event, args.ref, os.environ.get("GITHUB_SHA", ""))
     for job in sorted(needs):
         entry = needs[job] if isinstance(needs[job], dict) else {}
         print(f"{job}: {entry.get('result')}")
