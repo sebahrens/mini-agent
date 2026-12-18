@@ -1041,6 +1041,8 @@ pub(crate) struct StreamGuard {
     /// what actually arrived, never more than the request's upper bound
     /// (mini-agent-4zov7).
     streamed_bytes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(super) received_chunk: tokio::sync::Notify,
     /// OpenRouter only: where to ask for the real counts, and the generation
     /// id the stream announced (mini-agent-qqknv).
     generation: std::sync::Mutex<(Option<generation::Target>, Option<String>)>,
@@ -1061,6 +1063,8 @@ impl StreamGuard {
             finished: Default::default(),
             estimate: Default::default(),
             streamed_bytes: Default::default(),
+            #[cfg(test)]
+            received_chunk: Default::default(),
             generation: Default::default(),
         })
     }
@@ -1080,6 +1084,10 @@ impl StreamGuard {
     pub(crate) fn add_streamed(&self, bytes: usize) {
         self.streamed_bytes
             .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if bytes > 0 {
+            self.received_chunk.notify_one();
+        }
     }
     /// Records the conservative usage bound charged if this stream ends
     /// before its final usage report.

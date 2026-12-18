@@ -644,9 +644,21 @@ async fn usd_budget_native_primary_cancel_before_final_settles_an_estimated_rece
             None,
         );
         tokio::pin!(work);
+        // Receipt of the request alone does not mean the client has opened
+        // the response. Wait for actual bytes while the server withholds Final.
+        let first_chunk = async {
+            wire.wait_calls(1).await;
+            let guard = run.sdk_stream_guard().expect("admitted primary request");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                guard.received_chunk.notified(),
+            )
+            .await
+            .expect("the transport never read the held response");
+        };
         tokio::select! {
-            result=&mut work=>panic!("unexpected completion: {:?}",result.failure),
-            _=tokio::time::sleep(std::time::Duration::from_millis(150))=>{}
+            result = &mut work => panic!("unexpected completion: {:?}", result.failure),
+            _ = first_chunk => {}
         }
         assert_eq!(wire.calls.load(Ordering::Acquire), 1);
         assert!(
