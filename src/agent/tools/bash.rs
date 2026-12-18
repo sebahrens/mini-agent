@@ -6190,44 +6190,87 @@ mod tests {
         assert!(too_many.to_string().contains("1 to 64"), "{too_many}");
     }
 
-    /// Ctrl-D ends a python REPL (EOF) and Ctrl-C interrupts a foreground
-    /// `sleep` in a pty shell without killing the shell.
+    #[cfg(unix)]
+    async fn wait_for_pty_key_fixture(
+        status: &JobStatusTool,
+        id: &str,
+        until: Option<&str>,
+    ) -> String {
+        let output = status
+            .call(JobStatusArgs {
+                id: Some(id.to_string()),
+                action: JobAction::Wait,
+                since: Some(0),
+                timeout_ms: Some(10_000),
+                until: until.map(str::to_string),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let reached = match until {
+            Some(_) => output.starts_with("Wait: output matched "),
+            None => !output.contains("Status: running") && !output.contains("Status: stopping"),
+        };
+        if !reached {
+            let cleanup = status.sandbox.stop_background_job(id).await.map(|_| ());
+            panic!("PTY fixture did not reach {until:?}: {output}\nJob cleanup: {cleanup:?}");
+        }
+        output
+    }
+
+    /// Ctrl-D ends a Python REPL (EOF) and Ctrl-C interrupts a ready
+    /// foreground process without killing its PTY shell.
     #[cfg(unix)]
     #[tokio::test]
     async fn job_keys_send_eof_to_a_repl_and_interrupt_to_a_pty_shell() {
         let shell = test_tool();
         let status = JobStatusTool::new(shell.sandbox.clone(), None);
-        let id = start_pty_job(&shell, "python3 -i -q").await;
-        let mut seen = job_input(&status, &id, "print(6*7)\n").await.unwrap();
-        // Python's startup can outlast the write: poll for the answer, which
-        // the echo of the typed line does not contain.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !seen.contains("42") {
-            assert!(Instant::now() < deadline, "REPL never answered: {seen}");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            seen.push_str(&poll_job(&status, &id, None).await);
-        }
+        // Use the standard console with plain input instead of loading a
+        // line editor. The terminal then provides canonical EOF handling.
+        let id = start_pty_job(
+            &shell,
+            r#"python3 -I -S -c 'import code; code.interact(banner="", readfunc=input, exitmsg="")'"#,
+        )
+        .await;
+        // The new primary prompt appears only after this line has run. Its
+        // text is split in the command so the input echo cannot match it.
+        job_input(
+            &status,
+            &id,
+            "import sys; print(6*7); sys.ps1 = 'answer-' + 'ready> '\n",
+        )
+        .await
+        .unwrap();
+        let ready = wait_for_pty_key_fixture(&status, &id, Some("answer-ready> ")).await;
+        assert!(
+            ready.lines().any(|line| matches!(line, "42" | ">>> 42")),
+            "{ready}"
+        );
         job_keys(&status, &id, &[JobKey::CtrlD]).await.unwrap();
-        let terminal = wait_for_terminal_job(&status, &id).await;
+        let terminal = wait_for_pty_key_fixture(&status, &id, None).await;
         assert!(terminal.contains("Status: completed"), "{terminal}");
         assert!(terminal.contains("Exit code: 0"), "{terminal}");
 
         let id = start_pty_job(&shell, "sh").await;
-        job_input(&status, &id, "sleep 300\n").await.unwrap();
-        let started = Instant::now();
+        // Announce readiness after installing the handler. Its exit status
+        // proves Ctrl-C reached the foreground process.
+        job_input(
+            &status,
+            &id,
+            concat!(
+                "python3 -I -S -c 'import signal, sys; ",
+                "signal.signal(signal.SIGINT, lambda *_: sys.exit(73)); ",
+                "print(\"foreground-\" + \"ready\", flush=True); signal.pause()'\n",
+            ),
+        )
+        .await
+        .unwrap();
+        wait_for_pty_key_fixture(&status, &id, Some("foreground-ready")).await;
         job_keys(&status, &id, &[JobKey::CtrlC]).await.unwrap();
-        let mut seen = job_input(&status, &id, "echo after-$((20+1))\n")
+        job_input(&status, &id, "echo after-$((20+1))-$?\n")
             .await
             .unwrap();
-        while !seen.contains("after-21") {
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "shell never answered after the interrupt: {seen}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            seen.push_str(&poll_job(&status, &id, None).await);
-        }
-        assert!(started.elapsed() < Duration::from_secs(20));
+        wait_for_pty_key_fixture(&status, &id, Some("after-21-73")).await;
         shell.sandbox.stop_background_job(&id).await.unwrap();
     }
 
