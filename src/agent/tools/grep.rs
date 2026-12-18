@@ -1245,6 +1245,7 @@ impl Tool for GrepTool {
         let include_re = args
             .include
             .as_deref()
+            .filter(|glob| !glob.is_empty())
             .map(Self::compile_include_glob)
             .transpose()?;
 
@@ -2469,6 +2470,33 @@ mod tests {
             case_insensitive: false,
             files_only: false,
             count: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_include_matches_omitted_and_null_for_directory_and_file() {
+        let dir = TempDir::new("empty-include");
+        let file = dir.path().join("match.txt");
+        std::fs::write(&file, "needle\n").unwrap();
+        let tool = GrepTool::new(None, None, 10);
+
+        for path in [dir.path(), file.as_path()] {
+            let omitted = serde_json::json!({ "pattern": "needle", "path": path });
+            let output = tool
+                .call(serde_json::from_value(omitted.clone()).unwrap())
+                .await
+                .unwrap();
+            assert!(output.contains("match.txt:1:needle"), "{output}");
+
+            for include in [serde_json::Value::Null, serde_json::json!("")] {
+                let mut explicit = omitted.clone();
+                explicit["include"] = include;
+                let explicit_output = tool
+                    .call(serde_json::from_value(explicit).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(explicit_output, output, "search path {}", path.display());
+            }
         }
     }
 
