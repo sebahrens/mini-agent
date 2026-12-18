@@ -138,6 +138,7 @@ pub(crate) struct EvidenceMeta {
     /// `(server, tool)` of a persona MCP tool call, re-judged with the
     /// parent's `mcp_tool` rules.
     pub mcp: Option<(String, String)>,
+    pub failed: bool,
     pub text_bytes: u64,
     pub images: Vec<ImageMeta>,
     /// Image parts that could not be validated (not retained).
@@ -197,6 +198,7 @@ pub(crate) struct ChildEvidence {
     records: Vec<(EvidenceMeta, Option<EvidenceContent>)>,
     /// Tool results past the record limit, counted only.
     unrecorded: usize,
+    failed_reads: usize,
     content_bytes: usize,
     limits: EvidenceLimits,
     /// The child's working directory; relative tool paths are anchored here
@@ -312,6 +314,10 @@ impl ChildEvidence {
         arguments: &serde_json::Value,
         result: &rig::message::ToolResult,
     ) {
+        let failed = result.is_error == Some(true);
+        if tool == "read" && failed {
+            self.failed_reads = self.failed_reads.saturating_add(1);
+        }
         if self.records.len() >= self.limits.records {
             self.unrecorded = self.unrecorded.saturating_add(1);
             return;
@@ -382,6 +388,7 @@ impl ChildEvidence {
                 path,
                 path_checks,
                 mcp,
+                failed,
                 text_bytes,
                 images,
                 invalid_images,
@@ -568,6 +575,7 @@ pub(crate) struct StoredEvidence {
     pub task_id: String,
     pub metas: Vec<EvidenceMeta>,
     pub unrecorded: usize,
+    pub failed_reads: usize,
     files: Vec<Option<PathBuf>>,
 }
 
@@ -633,6 +641,7 @@ impl EvidenceIndex {
         let session = session_id.to_string();
         let records = evidence.records;
         let unrecorded = evidence.unrecorded;
+        let failed_reads = evidence.failed_reads;
         let max_children = evidence.limits.children;
         let written = crate::agent::runner::spawn_blocking_scoped(move || {
             let mut metas = Vec::with_capacity(records.len());
@@ -660,6 +669,7 @@ impl EvidenceIndex {
             task_id,
             metas,
             unrecorded,
+            failed_reads,
             files,
         });
         let evicted = {

@@ -855,7 +855,7 @@ With `task_evidence = true` (the default), the host also records every tool
 result of each child, in tool-call order, as `E1`, `E2`, … (forced
 `SubagentStop` continuations continue the numbering). A record holds the text
 and validated image parts, the tool name, a sanitized argument summary, size,
-MIME type, image dimensions and an estimated token cost. Content is written to
+MIME type, image dimensions, an estimated token cost, and the tool failure status. Content is written to
 the session's private tool-output directory; the session keeps only metadata.
 The limits are configurable in `[subagents]` (each clamped to 1..ceiling):
 
@@ -908,11 +908,17 @@ Cited:
 10 further records are available by ID.
 ```
 
+The host labels failed tool results in the table. A separate notice counts
+failed `read` results observed in the child's conversation, including uncited
+results and results past the record limit. The notice asks the parent to check
+whether other results cover the affected scope.
+
 Rows list cited records only. The target is the child's own argument, stripped
 of Markdown/table/marker syntax and capped at 60 bytes. When the report was
 withheld, the first 16 records are listed instead (they are host-recorded tool
 output, not child prose). The section counts against `task_max_output_bytes`
-and is dropped whole when it would take more than half of what remains. The
+and the full index is omitted when it would take more than half of what remains.
+The compact failure notice and resume line are kept when they fit. The
 `## Isolated worktree` section of write children is unchanged (it is still part
 of the quoted output).
 

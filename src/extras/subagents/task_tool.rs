@@ -4530,19 +4530,31 @@ fn cancelled_partial(
 /// Rows of the evidence index offered when the child's report was withheld.
 const WITHHELD_EVIDENCE_ROWS: usize = 16;
 
-/// `suffix` when it fits `limit` bytes; otherwise only its resume line plus a
-/// note that the evidence index was omitted, or nothing if even that is too big.
+const FAILED_READS_PREFIX: &str = "[host: child read failures: ";
+
+/// Keep the whole suffix when it fits. On overflow, preserve the compact
+/// read failure notice and resume line when possible.
 fn fit_host_suffix(suffix: String, limit: usize) -> Option<String> {
     if suffix.len() <= limit {
         return Some(suffix);
     }
-    let resume = suffix
-        .lines()
-        .find(|line| line.starts_with("[child id: "))?;
-    let kept = format!(
-        "{resume}\n[host: evidence index omitted; it did not fit the aggregate output limit]\n"
-    );
-    (kept.len() <= limit).then_some(kept)
+    let mut kept = String::new();
+    for prefix in [FAILED_READS_PREFIX, "[child id: "] {
+        if let Some(line) = suffix.lines().find(|line| line.starts_with(prefix))
+            && kept.len() + line.len() < limit
+        {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let omitted = "[host: evidence index omitted; it did not fit the aggregate output limit]\n";
+    if kept.len() + omitted.len() <= limit {
+        kept.push_str(omitted);
+    }
+    Some(kept)
 }
 
 /// The host-authored `## Evidence` section placed after a child's closing
@@ -4560,7 +4572,7 @@ fn render_evidence_section(
 ) -> Option<String> {
     use super::evidence::Retention;
     let total = stored.metas.len();
-    if total == 0 && stored.unrecorded == 0 {
+    if total == 0 && stored.unrecorded == 0 && stored.failed_reads == 0 {
         return None;
     }
     // A free-form report has no Findings section, so its citations are
@@ -4592,6 +4604,15 @@ fn render_evidence_section(
             stored.task_id
         );
     }
+    if stored.failed_reads > 0 {
+        section.insert_str(
+            0,
+            &format!(
+                "{FAILED_READS_PREFIX}{}. Check whether other results cover the affected scope.]\n",
+                stored.failed_reads
+            ),
+        );
+    }
     if !rows.is_empty() {
         section.push_str(if withheld {
             "Index (the answer was not contract-checked, so no citation was verified):\n"
@@ -4607,8 +4628,9 @@ fn render_evidence_section(
                 Retention::TextClipped => " (text clipped)",
                 Retention::OverCeiling | Retention::Unstored => " (content not retained)",
             };
+            let failure = if meta.failed { " (tool failed)" } else { "" };
             section.push_str(&format!(
-                "| {} | {} | {} | {}{retention} | {} | {} |\n",
+                "| {} | {} | {} | {}{retention}{failure} | {} | {} |\n",
                 meta.id(),
                 meta.tool,
                 meta.target,
@@ -4827,9 +4849,8 @@ async fn execute_tasks_with_budget_cancellable(
             .saturating_sub(output_bytes)
             .saturating_sub(section_overhead);
         // The host evidence index is kept only when it leaves at least half
-        // of the remaining budget to the child's own report; when dropped,
-        // the resume line stays (the conversation is already stored) with a
-        // note that the rest was omitted.
+        // of the remaining budget to the child's own report. Preserve compact
+        // host notices when the full suffix would exceed that budget.
         // A failed child carries only the host's resume line (mini-agent-uw0xl).
         let suffix = child
             .host_suffix
@@ -10708,6 +10729,101 @@ mod child_continuation_tests {
             "src/lib.rs:7.\n",
             &format!("src/lib.rs:7. [evidence: {id}]\n"),
         )
+    }
+
+    #[tokio::test]
+    async fn delegated_evidence_reports_failed_reads_and_preserves_successful_reads() {
+        use crate::extras::subagents::evidence::{ChildEvidence, EvidenceIndex};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("fixture.rs");
+        std::fs::write(&source, "fn fixture_source() {}\n").unwrap();
+
+        for (reads, failed_reads, cited_id) in [
+            (vec![true, true], 2, None),
+            (vec![false], 0, Some("E1")),
+            (vec![true, false], 1, Some("E2")),
+        ] {
+            let mut turns: Vec<_> = reads
+                .iter()
+                .enumerate()
+                .map(|(index, &fail)| {
+                    let mut args = serde_json::json!({"path": source});
+                    if fail {
+                        args["offset"] = serde_json::json!(index + 1);
+                        args["character_offset"] = serde_json::json!(1);
+                    }
+                    vec![
+                        MockStreamEvent::tool_call(format!("read-{index}"), "read", args),
+                        MockStreamEvent::final_response_with_default_usage(),
+                    ]
+                })
+                .collect();
+            let report = cited_id.map_or_else(|| CONTRACT.to_owned(), cited);
+            turns.push(text_usage(&report, 10));
+            let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns(turns))
+                .tool(crate::agent::tools::ReadTool::new(None, None, None, 100))
+                .build();
+            let run = run_subagent_with_history(
+                &agent,
+                "inspect fixture.rs",
+                Vec::new(),
+                reads.len() + 2,
+                None,
+                &crate::retry::RetryConfig::default(),
+                SharedUsageLedger::default(),
+                None,
+            )
+            .await;
+            let mut evidence = ChildEvidence::default();
+            evidence.record_history(&run.history);
+            let session = format!("read-evidence-{}", uuid::Uuid::new_v4());
+            let stored = EvidenceIndex::default()
+                .store(&session, "task-read".into(), evidence)
+                .await;
+            assert_eq!(stored.metas.len(), reads.len());
+            assert_eq!(stored.failed_reads, failed_reads);
+            assert!(stored.metas.iter().map(|meta| meta.failed).eq(reads));
+
+            let section = render_evidence_section(
+                &stored,
+                &run.response.unwrap(),
+                false,
+                &Default::default(),
+                &[],
+                false,
+            )
+            .unwrap();
+            assert!(!section.contains("fixture_source"), "{section}");
+            if failed_reads > 0 {
+                let notice = format!("{FAILED_READS_PREFIX}{failed_reads}.");
+                assert!(section.contains(&notice), "{section}");
+                let compact = fit_host_suffix(section.clone(), 120).unwrap();
+                assert!(compact.contains(&notice), "{compact}");
+                assert!(!compact.contains("## Evidence"), "{compact}");
+                let cited_failure = render_evidence_section(
+                    &stored,
+                    &cited("E1"),
+                    false,
+                    &Default::default(),
+                    &[],
+                    false,
+                )
+                .unwrap();
+                assert!(cited_failure.contains("(tool failed)"), "{cited_failure}");
+            } else {
+                assert!(!section.contains(FAILED_READS_PREFIX), "{section}");
+                assert!(!section.contains("(tool failed)"), "{section}");
+            }
+
+            if let Some(id) = cited_id {
+                assert!(section.contains(&format!("| {id} | read |")), "{section}");
+                let (_, file) = stored.get(id).unwrap();
+                let content =
+                    crate::extras::subagents::evidence::load(&session, file.unwrap()).unwrap();
+                assert!(content.text.contains("fn fixture_source() {}"));
+            }
+        }
     }
 
     #[tokio::test]
