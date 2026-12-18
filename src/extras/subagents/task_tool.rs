@@ -4539,7 +4539,7 @@ fn fit_host_suffix(suffix: String, limit: usize) -> Option<String> {
         return Some(suffix);
     }
     let mut kept = String::new();
-    for prefix in [FAILED_READS_PREFIX, "[child id: "] {
+    for prefix in ["[child id: ", FAILED_READS_PREFIX] {
         if let Some(line) = suffix.lines().find(|line| line.starts_with(prefix))
             && kept.len() + line.len() < limit
         {
@@ -6279,15 +6279,18 @@ mod tests {
     #[test]
     fn oversized_host_suffix_keeps_the_resume_line() {
         let resume = super::super::resume::resume_line("abc");
-        let suffix = format!("{resume}## Evidence\n{}", "row\n".repeat(200));
+        let failure = format!("{FAILED_READS_PREFIX}2.]\n");
+        let suffix = format!("{resume}{failure}## Evidence\n{}", "row\n".repeat(200));
         assert_eq!(
             fit_host_suffix(suffix.clone(), suffix.len()),
             Some(suffix.clone())
         );
         let kept = fit_host_suffix(suffix.clone(), 400).unwrap();
         assert!(kept.starts_with(&resume));
+        assert!(kept.contains(&failure));
         assert!(kept.contains("evidence index omitted"));
         assert!(!kept.contains("## Evidence"));
+        assert_eq!(fit_host_suffix(suffix.clone(), resume.len()), Some(resume));
         assert_eq!(fit_host_suffix(suffix, 10), None);
         assert_eq!(fit_host_suffix("## Evidence\n".repeat(50), 10), None);
     }
