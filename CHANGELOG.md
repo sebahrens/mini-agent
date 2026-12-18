@@ -6,6 +6,19 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-18
+
+This release includes the changes since v1.10.4. The full entry is in the tagged [changelog](https://github.com/sebahrens/mini-agent/blob/v1.12.1/CHANGELOG.md#1121---2026-12-18).
+
+- OpenAI and Azure Responses preserve optional function arguments. Copilot Codex keeps strict tool schemas and permits null for unused `read` and `grep` arguments. An empty `grep` include now leaves the file search unfiltered.
+- Parent agents see a host-generated notice when delegated reads fail. Successful evidence remains available through `task_evidence`.
+- ChatGPT login and the Bedrock, Vertex, Azure, and Copilot provider routes are available. See the configuration guide for supported authentication and endpoint settings.
+- macOS 27 has validated JS worker and learned-skill containment. Windows on ARM has native MSI and VSIX candidates.
+- `mini-agent update --prerelease` opts into release candidates. Stable remains the default, and the updater verifies the same checksums and provenance on both channels.
+- The release dependency lock uses patched `serde_json` and replaces the yanked Serde versions.
+
+<!-- end of GitHub release notes -->
+
 ### Added
 
 - macOS 27: the contained `js` tool and learned skills are available. macOS 27 joins the validated Seatbelt majors after the production-binary containment matrix, the native containment test and the named-FIFO regression passed on 27.2.1; assurance stays `DeprecatedBestEffort` and other majors stay unavailable (mini-agent-srs86).
@@ -2787,7 +2800,8 @@ as 1.9.3; all of its changes ship in 1.9.4.
 
 Thanks to sebahrens and platon2001 for the release work.
 
-[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.10.4...HEAD
+[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.1...HEAD
+[1.12.1]: https://github.com/sebahrens/mini-agent/compare/v1.10.4...v1.12.1
 [1.10.4]: https://github.com/sebahrens/mini-agent/compare/v1.9.4...v1.10.4
 [1.9.4]: https://github.com/sebahrens/mini-agent/compare/v1.8.0...v1.9.4
 [1.8.0]: https://github.com/sebahrens/mini-agent/compare/v1.7.2...v1.8.0

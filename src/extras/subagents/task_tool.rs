@@ -10738,7 +10738,7 @@ mod child_continuation_tests {
     async fn delegated_evidence_reports_failed_reads_and_preserves_successful_reads() {
         use crate::extras::subagents::evidence::{ChildEvidence, EvidenceIndex};
 
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = crate::tests::OwnedTestDirectory::new("delegated-read-evidence");
         let source = fixture.path().join("fixture.rs");
         std::fs::write(&source, "fn fixture_source() {}\n").unwrap();
 

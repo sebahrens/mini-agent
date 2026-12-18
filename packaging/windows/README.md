@@ -25,9 +25,9 @@ VSIX must be the matching `win32-<MsiArch>` build; add `-p:MsiArch=arm64` for th
 dotnet build packaging/windows/installer.wixproj `
   --configuration Release `
   --output msi-output `
-  -p:ProductVersion=1.12.0 `
+  -p:ProductVersion=1.12.1 `
   -p:BinaryPath=C:\artifacts\mini-agent.exe `
-  -p:VsixPath=C:\artifacts\mini-agent-1.12.0-win32-x64.vsix `
+  -p:VsixPath=C:\artifacts\mini-agent-1.12.1-win32-x64.vsix `
   -p:ThirdPartyLicensesPath=C:\artifacts\THIRD_PARTY_LICENSES
 ```
 

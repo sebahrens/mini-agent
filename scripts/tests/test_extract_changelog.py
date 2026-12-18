@@ -37,6 +37,28 @@ Next.
         with self.assertRaisesRegex(ValueError, "no release notes for 2.0.0"):
             EXTRACT_CHANGELOG.extract_version("## [1.8.0]\n\n- Present.\n", "2.0.0")
 
+    def test_publishes_summary_without_the_detailed_changelog(self) -> None:
+        changelog = """## [1.8.0]
+
+- Release summary.
+
+<!-- end of GitHub release notes -->
+
+- Details remain in the changelog.
+
+## [1.7.2]
+
+- Older release.
+"""
+        self.assertEqual(
+            "- Release summary.\n",
+            EXTRACT_CHANGELOG.extract_version(changelog, "1.8.0"),
+        )
+        self.assertEqual(
+            "- Older release.\n",
+            EXTRACT_CHANGELOG.extract_version(changelog, "1.7.2"),
+        )
+
     def test_oldest_release_excludes_reference_links(self) -> None:
         changelog = """# Changelog
 

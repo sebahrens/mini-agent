@@ -1059,11 +1059,22 @@ class Phase6CiWorkflowTests(unittest.TestCase):
         for job in workflow_jobs(self.workflow):
             with self.subTest(job=job):
                 header = job_body(self.workflow, job).split("    steps:\n", 1)[0]
-                timeouts = re.findall(r"(?m)^    timeout-minutes: (\d+)$", header)
+                timeouts = re.findall(r"(?m)^    timeout-minutes: (.+)$", header)
                 self.assertEqual(1, len(timeouts), f"{job} must declare one job-level timeout")
-                minutes = int(timeouts[0])
-                self.assertGreater(minutes, 0)
-                self.assertLessEqual(minutes, 120)
+                timeout = timeouts[0]
+                if job == "platform-paths":
+                    matrix_limit = re.fullmatch(
+                        r"\$\{\{ matrix\.os == 'macos-latest' && (\d+) \|\| (\d+) \}\}",
+                        timeout,
+                    )
+                    self.assertIsNotNone(matrix_limit)
+                    minutes = tuple(map(int, matrix_limit.groups()))
+                    self.assertLess(minutes[1], minutes[0])
+                else:
+                    minutes = (int(timeout),)
+                for value in minutes:
+                    self.assertGreater(value, 0)
+                    self.assertLessEqual(value, 120)
         for job in (
             "windows-general-sandbox-policy",
             "windows-worker-containment-gate",

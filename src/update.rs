@@ -470,9 +470,9 @@ fn select_prerelease(bytes: &[u8]) -> Result<semver::Version, String> {
         .map_err(|_| "the releases response is not valid release JSON".to_string())?;
     releases
         .into_iter()
-        .filter(|release| !release.draft)
+        .filter(|release| !release.draft && release.tag_name.starts_with('v'))
         .filter_map(|release| {
-            let version = release_version(release.tag_name.strip_prefix('v')?)?;
+            let version = release_version(&release.tag_name)?;
             (release.prerelease != version.pre.is_empty()).then_some(version)
         })
         .max()
@@ -533,6 +533,8 @@ mod tests {
             {"tag_name":"v8.0.0","draft":false,"prerelease":true},
             {"tag_name":"v7.0.0-rc.1","draft":false,"prerelease":false},
             {"tag_name":"v6.0.0-rc.1+other","draft":false,"prerelease":true},
+            {"tag_name":"vv5.0.0-rc.1","draft":false,"prerelease":true},
+            {"tag_name":"4.0.0-rc.1","draft":false,"prerelease":true},
             {"tag_name":"v1.3.0-rc.2","draft":false,"prerelease":true},
             {"tag_name":"v1.2.0","draft":false,"prerelease":false},
             {"tag_name":"v1.3.0-rc.10","draft":false,"prerelease":true}

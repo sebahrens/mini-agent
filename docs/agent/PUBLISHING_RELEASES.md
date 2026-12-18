@@ -258,7 +258,8 @@ binaries and Corresponding Source, run `just post-release` to update packaging c
 Before running the release command, update the matching version section in `CHANGELOG.md`. Confirm
 that it calls out breaking changes, security exceptions, manual follow-up, and any benchmark state
 that still lacks evidence. The release workflow extracts that section and uses it as the GitHub
-release body, so the heading must match the Cargo version.
+release body, so the heading must match the Cargo version. For a large entry, place
+`<!-- end of GitHub release notes -->` after the summary and keep the full details below it.
 
 1. Verifies the working tree is clean
 2. Bumps the version in `Cargo.toml`
