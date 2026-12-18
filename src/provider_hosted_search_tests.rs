@@ -336,17 +336,9 @@ async fn openai_responses_optional_arguments_work_on_the_wire() {
         format!("{marker}\nsecond line\n"),
     )
     .unwrap();
-    let read = ReadTool::new(None, None, None, 100).with_workspace(root.path());
+    let new_read = || ReadTool::new(None, None, None, 100).with_workspace(root.path());
     let grep = GrepTool::new(None, None, 100).with_workspace(root.path());
     let question = AskUserTool::new(None, Default::default());
-    let definitions: Vec<_> = [&read as &dyn ToolDyn, &grep, &question]
-        .into_iter()
-        .map(|tool| ToolDefinition {
-            name: tool.name(),
-            description: tool.description(),
-            parameters: tool.parameters(),
-        })
-        .collect();
     // Retain coverage of schemas containing oneOf, as in the reported client.
     let legacy_question = json!({
         "type":"object",
@@ -356,6 +348,15 @@ async fn openai_responses_optional_arguments_work_on_the_wire() {
     let hosted = json!({"type":"web_search","search_context_size":"low"});
 
     for streaming in [false, true] {
+        let read = new_read();
+        let definitions: Vec<_> = [&read as &dyn ToolDyn, &grep, &question]
+            .into_iter()
+            .map(|tool| ToolDefinition {
+                name: tool.name(),
+                description: tool.description(),
+                parameters: tool.parameters(),
+            })
+            .collect();
         let (listener, base_url) = bind().await;
         let config: Config = serde_json::from_value(json!({
             "custom_providers":{"responses-fixture":{
@@ -491,6 +492,7 @@ async fn openai_responses_optional_arguments_work_on_the_wire() {
         }
     }
 
+    let read = new_read();
     for args in [
         json!({"path":"sample.txt","offset":1,"limit":1}),
         json!({"path":"sample.txt","character_offset":1,"character_limit":marker.len()}),
