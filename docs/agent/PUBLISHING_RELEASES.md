@@ -293,7 +293,8 @@ A release is built and published only from a commit CI has passed:
   production changes require the full applicable matrix.
   See [CI change impact](https://github.com/sebahrens/mini-agent/blob/main/docs/development/ci-impact.md)
   for the maintained input rules.
-  `failure` and `cancelled` are never accepted. `scripts/ci_success.py` owns that decision.
+  A failed or cancelled gating check fails the aggregate. The optional evidence lookup can fail
+  if both fresh matrices pass. `scripts/ci_success.py` owns that decision.
   Adding a CI job without adding it to `ci-success` fails the workflow policy tests.
   The heavy native Phase 6 gates (`macos-worker-containment-gate`, `windows-worker-containment-gate`,
   `windows-general-sandbox-policy` and the `phase6-cross-platform-gate` aggregate) run only for tag
@@ -303,6 +304,12 @@ A release is built and published only from a commit CI has passed:
   and test scopes and for drift/tag coverage. It provides per-change coverage of Linux-only code.
   The macOS gates are reproducible locally on a Mac. To run the full matrix without a tag, start
   the CI workflow manually (Actions > CI > Run workflow, scope `full`, or `gh workflow run ci.yml`).
+- A tag CI run can reuse ordinary test or Clippy results from an exact-commit `main` push in
+  the same repository. The read-only resolver checks that the original attempt completed within
+  24 hours and that every expected row ran its checks successfully on the required runner label.
+  If evidence is incomplete or unavailable, CI runs the full affected matrix. The tag still runs
+  native containment, dependency and release-specific checks, and publication still requires the
+  tag run's `ci-success`.
 - The release workflow's first job, `verify-tag`, checks that the tagged commit is an ancestor of
   `origin/main` and that the embedded model catalog is current. The read-only candidate jobs and
   `verify-ci` then run in parallel. The release build jobs provide the exact platform archives that

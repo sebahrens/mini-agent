@@ -47,10 +47,14 @@ match the verified diff. This scope runs package metadata policy, the Linux
 VS Code native ACP and VSIX checks with npm audit and SBOM, the Windows
 default compile and editor fixture, and Corresponding Source assembly.
 
-Tags, scheduled drift checks, full manual runs, and unresolved history retain
-their existing full/fail-open policy. The explicit Windows manual proof scopes
-are unchanged. The formatting job executes the scope, fingerprint, and workflow
-filter regression tests on every normal push, including records-only changes.
+Tags and unresolved history still use the full change-impact scope. For tags,
+the test and Clippy matrices can each reuse verified evidence from the exact
+commit's `main` run, independently of the input fingerprint cache. The
+[release guide](../agent/PUBLISHING_RELEASES.md#ci-gate-before-release) describes
+the evidence requirements and fresh checks. Scheduled drift checks and manual
+dispatch continue to use their event and input scopes. The formatting job runs
+the scope, fingerprint, and workflow filter regression tests on every normal
+push, including records-only changes.
 The classifier logs its decision, fallback reason, and at most 20 changed paths.
 Paths are JSON-escaped so embedded newlines cannot create misleading log entries.
 

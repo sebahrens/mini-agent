@@ -6,10 +6,10 @@ starts. This gate waits, with a bounded deadline, for that CI run's
 `ci-success` aggregate check run and passes only when it concluded `success`.
 
 The check run must belong to the CI workflow run started by the tag push itself
-(`event=push`, `head_branch=<tag>`): tag builds always run the full matrix,
-whereas a `main` push run can report `ci-success` after skipping the matrix for
-a documentation-only diff. Binding to that run's check suite also ignores any
-same-named check run created by another app.
+(`event=push`, `head_branch=<tag>`). Tag CI requires fresh native checks and
+verifies any exact-commit main evidence used for its ordinary test and Clippy
+matrices. Binding to the tag run's check suite also ignores same-named checks
+from other apps.
 """
 
 from __future__ import annotations
