@@ -6,6 +6,27 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.12.2] - 2026-12-18
+
+This release includes the changes since v1.10.4, the previous public release. The
+v1.12.1 tag was never published as a GitHub release. Its
+[full changelog](https://github.com/sebahrens/mini-agent/blob/v1.12.1/CHANGELOG.md#1121---2026-12-18)
+records the intervening changes.
+
+### Highlights
+
+- ChatGPT sign-in and provider routes for Bedrock, Vertex, Azure, and Copilot expand model access. OpenAI and Azure Responses preserve optional function arguments. Copilot Codex accepts null for unused `read` and `grep` arguments while retaining strict schemas. An empty `grep` include leaves the search unfiltered.
+- Parent agents receive a host notice when a delegated read fails. Successful delegated evidence remains available through `task_evidence`.
+- macOS 27 supports the contained JavaScript tool and learned skills. Windows on ARM has a native MSI and a bundled ARM64 VS Code extension candidate.
+- `mini-agent update --prerelease` follows preview builds on demand. Stable is the default, and both channels verify checksums and build provenance.
+- The dependency lock includes patched `serde_json` and replaces yanked Serde versions.
+
+### Release and test fixes
+
+- Windows MSI tests now verify that a fresh shell can resolve the installed executable from the persisted PATH and that uninstall removes the PATH entry. CI and the release workflow use the same checks.
+- Release-tag CI can reuse a recent, complete test or Clippy matrix from a successful main push for the exact tagged commit. It reruns a matrix when evidence is unavailable and still runs fresh native containment and dependency checks.
+- PTY regression fixtures wait for the terminal to be ready before sending input, avoiding startup races in the shell tests.
+
 ## [1.12.1] - 2026-12-18
 
 This release includes the changes since v1.10.4. The full entry is in the tagged [changelog](https://github.com/sebahrens/mini-agent/blob/v1.12.1/CHANGELOG.md#1121---2026-12-18).
@@ -2800,7 +2821,8 @@ as 1.9.3; all of its changes ship in 1.9.4.
 
 Thanks to sebahrens and platon2001 for the release work.
 
-[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.1...HEAD
+[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.2...HEAD
+[1.12.2]: https://github.com/sebahrens/mini-agent/compare/v1.10.4...v1.12.2
 [1.12.1]: https://github.com/sebahrens/mini-agent/compare/v1.10.4...v1.12.1
 [1.10.4]: https://github.com/sebahrens/mini-agent/compare/v1.9.4...v1.10.4
 [1.9.4]: https://github.com/sebahrens/mini-agent/compare/v1.8.0...v1.9.4

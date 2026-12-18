@@ -3255,7 +3255,7 @@ dependencies = [
 
 [[package]]
 name = "mini-agent"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "aes",
  "agent-client-protocol",
