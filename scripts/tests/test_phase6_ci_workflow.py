@@ -1419,18 +1419,21 @@ class CiSuccessAggregateTests(unittest.TestCase):
                 condition,
             )
             self.assertIn("    needs: [changes, tag-ci-evidence]", body)
-            marker = body.split("name: Record exact main CI evidence", 1)[1]
+            before_marker, marker = body.split("name: Record exact main CI evidence", 1)
+            marker, after_marker = marker.split("- name: Record the pass marker for these inputs", 1)
             self.assertNotIn("- name:", marker)
+            self.assertIn("mode: save", after_marker)
             for fragment in (
                 "success()",
                 "github.event_name == 'push'",
                 "github.ref == 'refs/heads/main'",
-                "steps.fp.outputs.skip == 'false'",
+                "steps.fp.outputs.skip != 'true'",
                 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
             ):
                 self.assertIn(fragment, marker)
             actual_steps = ("test-linux", "test-macos") if family == "test" else ("run-clippy",)
             for step in actual_steps:
+                self.assertIn(f"id: {step}", before_marker)
                 self.assertIn(f"steps.{step}.conclusion == 'success'", marker)
 
     def test_tag_evidence_registry_matches_workflow_matrix(self) -> None:

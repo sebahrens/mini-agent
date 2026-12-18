@@ -262,6 +262,7 @@ def resolve(api: Api, repository: str, sha: str, now: datetime) -> dict[str, dic
 
 def main() -> int:
     proofs: dict[str, dict[str, Any]] = {}
+    sha = os.getenv("GITHUB_SHA", "")
     if (
         os.getenv("GITHUB_EVENT_NAME") == "push"
         and os.getenv("GITHUB_REF", "").startswith("refs/tags/v")
@@ -269,7 +270,7 @@ def main() -> int:
     ):
         try:
             proofs = resolve(
-                gh_api, os.getenv("GITHUB_REPOSITORY", ""), os.getenv("GITHUB_SHA", ""),
+                gh_api, os.getenv("GITHUB_REPOSITORY", ""), sha,
                 datetime.now(timezone.utc),
             )
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -279,8 +280,11 @@ def main() -> int:
         for family in EXPECTED_ROWS:
             proof = proofs.get(family)
             value = json.dumps(proof, separators=(",", ":")) if proof else ""
+            if value and not valid_evidence(value, sha, family):
+                print(f"Invalid {family} evidence. Running the fresh tag matrix.")
+                value = ""
             output.write(f"{family}_evidence={value}\n")
-            if proof:
+            if value:
                 print(f"Accepted {family} evidence from {os.environ['GITHUB_REPOSITORY']} {WORKFLOW_PATH} {value}")
     return 0
 

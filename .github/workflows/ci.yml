@@ -535,6 +535,12 @@ jobs:
         # in feedback.rs; these expire when their production consumers appear.
         run: cargo clippy --locked --all-targets ${{ matrix.features }} -- -D warnings
 
+      # Only a main push that ran the real row can be evidence for a later tag.
+      - name: Record exact main CI evidence
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fp.outputs.skip != 'true' && steps.run-clippy.conclusion == 'success'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
       - name: Record the pass marker for these inputs
         if: success() && steps.fp.outputs.skip != 'true' && steps.fp.outputs.write == 'true'
         uses: ./.github/actions/ci-fingerprint
@@ -543,12 +549,6 @@ jobs:
           job: clippy
           classes: production+tests
           key: ${{ steps.fp.outputs.key }}
-
-      # Only a main push that ran the real row can be evidence for a later tag.
-      - name: Record exact main CI evidence
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fp.outputs.skip == 'false' && steps.run-clippy.conclusion == 'success'
-        shell: bash
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
   test:
     if: always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps' && (needs.tag-ci-evidence.result != 'success' || needs.tag-ci-evidence.outputs.test_evidence == '')
@@ -750,6 +750,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.features == '--no-default-features --features js,skills' && steps.fp.outputs.skip != 'true'
         run: cargo test --locked --no-default-features --features js,skills phase5_operations_benchmark
 
+      # Only a main push that ran the real row can be evidence for a later tag.
+      - name: Record exact main CI evidence
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fp.outputs.skip != 'true' && (steps.test-linux.conclusion == 'success' || steps.test-macos.conclusion == 'success')
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
       - name: Record the pass marker for these inputs
         if: success() && steps.fp.outputs.skip != 'true' && steps.fp.outputs.write == 'true'
         uses: ./.github/actions/ci-fingerprint
@@ -758,12 +764,6 @@ jobs:
           job: test
           classes: production+tests
           key: ${{ steps.fp.outputs.key }}
-
-      # Only a main push that ran the real row can be evidence for a later tag.
-      - name: Record exact main CI evidence
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.fp.outputs.skip == 'false' && (steps.test-linux.conclusion == 'success' || steps.test-macos.conclusion == 'success')
-        shell: bash
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
   # The local ONNX/BGE embedding backend and the complete feature union run on
   # Linux, where ort-sys publishes a supported runtime artifact. The union is

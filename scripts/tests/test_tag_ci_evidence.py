@@ -196,6 +196,12 @@ class TagCiEvidenceTests(unittest.TestCase):
             ) as api:
                 self.assertEqual(evidence.main(), 0)
                 api.assert_not_called()
+            output.unlink()
+            with patch.dict(os.environ, env, clear=True), patch.object(
+                evidence, "resolve", return_value={"test": {"sha": SHA}}
+            ), patch("builtins.print"):
+                self.assertEqual(evidence.main(), 0)
+            self.assertEqual(output.read_text(), "test_evidence=\nclippy_evidence=\n")
 
     def test_aggregate_rejects_bad_or_mismatched_proofs(self):
         proof = evidence.resolve(FixtureApi(), REPO, SHA, NOW)["test"]
