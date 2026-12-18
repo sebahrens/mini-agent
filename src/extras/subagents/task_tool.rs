@@ -1810,20 +1810,14 @@ impl Tool for TaskTool {
     fn description(&self) -> String {
         concat!("Delegate work via a fresh-context subagent, read-only by default. A trusted mode: write persona may implement edits only when [subagents] allow_write = true; the parent permissions and sandbox still apply. ",
 crate::agent::prompt::task_delegation_rule!(),
-" Typical delegated work: where is X used, how does Y work, what calls Z, \
-audit Q across an unknown part of the codebase. \
-The subagent sees none of this conversation, your plan, or the files you have \
-read: state the goal and why, the paths and errors it needs, what is already \
-established or ruled out, and what to return and when to stop; describe the \
-goal, not the steps. It uses its configured read-only tools and returns a \
-structured report whose claims you should spot-check. \
-Send exactly one of `briefs` (structured handoffs, the primary form) or \
-`prompts` (shorthand for one-line questions); omit the unused field or pass []. \
-Multiple prompts or briefs use bounded parallelism and return in input order. \
-A failed child does not cancel its siblings. If the deadline or an aggregate \
-resource limit is reached, remaining work is cancelled, in-flight children \
-return their narration so far marked [partial: cancelled ...], and explicit \
-partial statuses are returned.")
+" For codebase questions and audits, give the child the goal and why, paths, \
+errors, known facts, ruled-out approaches, expected result and stopping condition. It cannot see \
+your conversation, plan or file reads. Spot-check its report. \
+Send exactly one of `briefs` (structured handoffs) or `prompts` (one-line \
+questions). Omit the other field or pass []. Children run with bounded \
+parallelism and report in input order. A child failure leaves siblings running. \
+At the deadline or aggregate limit, remaining work is cancelled and in-flight \
+narration is returned with [partial: cancelled ...] and explicit statuses.")
             .to_string()
     }
 
@@ -1887,13 +1881,13 @@ partial statuses are returned.")
         };
         let mut schema = serde_json::json!({
             "type": "object",
-            "description": "Provide exactly one of prompts or briefs. mini-agent validates this constraint when the tool call is decoded.",
+            "description": "Provide exactly one of prompts or briefs.",
             "properties": {
                 "prompts": {
                     "type": "array",
                     "maxItems": max_prompts,
                     "items": { "type": "string", "minLength": 1 },
-                    "description": "Shorthand for one-line questions, one or several run in parallel (for example 'Where is config loaded?'); prefer briefs when context is needed. Send either prompts or briefs, never both populated: omit this field or pass [] when using briefs."
+                    "description": "One-line questions. Prefer briefs when context is needed. Omit this field or pass [] when using briefs."
                 },
                 "briefs": {
                     "type": "array",
@@ -1930,7 +1924,7 @@ partial statuses are returned.")
                         },
                         "required": ["objective"]
                     },
-                    "description": "Structured handoffs for independent subagents: an objective plus optional context, known facts, file scope hints, constraints, expected content and a stopping condition. Send either briefs or prompts, never both populated: omit this field or pass [] when using prompts."
+                    "description": "Structured handoffs with a required objective and optional context, file scope, constraints, expected content and stopping condition. Omit this field or pass [] when using prompts."
                 },
                 "max_turns": {
                     "type": "integer",
