@@ -606,7 +606,7 @@ async fn copilot_responses_strict_read_and_grep_preserve_optional_arguments() {
                 ),
                 ("search", GrepTool::NAME, json!({"pattern":line_marker})),
             ];
-            let mut output = Vec::new();
+            let mut tool_calls = Vec::new();
             let mut events = String::new();
             for (index, (id, name, chosen)) in calls.into_iter().enumerate() {
                 let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
@@ -628,14 +628,14 @@ async fn copilot_responses_strict_read_and_grep_preserve_optional_arguments() {
                         "output_index":index,"item":item
                     })
                 ));
-                output.push(item);
+                tool_calls.push(item);
             }
             events.push_str(&format!(
                 "event: response.completed\ndata: {}\n\n",
                 json!({
-                    "type":"response.completed","sequence_number":output.len(),
+                    "type":"response.completed","sequence_number":tool_calls.len(),
                     "response":{"id":"resp_optional","object":"response","created_at":0,
-                        "status":"completed","model":model_name,"output":output}
+                        "status":"completed","model":model_name,"output":tool_calls}
                 })
             ));
             respond_sse(&mut socket, &events).await;
