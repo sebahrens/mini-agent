@@ -38,6 +38,15 @@ on the target branch do not turn a documentation PR into a full run. For changed
 Rust tests, platform markers from the current target revision are retained too.
 Pushes compare their exact before/after revisions. Missing or ambiguous PR
 ancestry conservatively runs the full matrix.
+
+A branch push or pull request can use the `vscode-dev-deps` scope for an
+exact patch increase to an existing pinned VS Code development dependency.
+The manifest and lockfile must agree, the runtime dependencies and package
+identity must match the previous revision, and the checkout under test must
+match the verified diff. This scope runs package metadata policy, the Linux
+VS Code native ACP and VSIX checks with npm audit and SBOM, the Windows
+default compile and editor fixture, and Corresponding Source assembly.
+
 Tags, scheduled drift checks, full manual runs, and unresolved history retain
 their existing full/fail-open policy. The explicit Windows manual proof scopes
 are unchanged. The formatting job executes the scope, fingerprint, and workflow

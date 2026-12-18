@@ -30,7 +30,9 @@ dispatch still run every row.
 
 For a full code scope, every applicable gating job must succeed, including
 `harness-regression` on branch pushes. The explicit test-scope and heavy-gate
-exceptions above are the only additional accepted skips for code=true runs.
+exceptions above apply alongside the explicit VS Code devDependency scope.
+That scope retains the Linux VSIX and SBOM, native Windows fixtures, and
+Corresponding Source assembly on branch pushes and pull requests.
 `failure` and `cancelled` are never accepted.
 """
 
@@ -39,8 +41,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from typing import Any
+
+if __package__:
+    from .ci_scope import VSCODE_SCOPE
+else:
+    from ci_scope import VSCODE_SCOPE
 
 # Jobs that must succeed on every event ci-success runs for.
 ALWAYS_REQUIRED = ("changes", "fmt")
@@ -80,6 +88,33 @@ TESTS_SCOPE_SKIPPABLE: dict[str, str | None] = {
 }
 
 
+# VS Code dev patch runs retain the native candidate, Windows fixture and
+# full Windows default row, source assembly, and package metadata policy.
+VSCODE_REQUIRED = ("vscode", "windows-default-compile", "corresponding-source")
+VSCODE_SCOPE_SKIPPABLE = {
+    "all-features",
+    "clippy",
+    "dependency-policy",
+    "harness-regression",
+    "install",
+    "linux-sandbox-policy",
+    "lsp-lifecycle",
+    "macos-gym-ownership",
+    "mcp-stdio",
+    "package",
+    "package-compliance-smoke",
+    "parallel-test-smoke",
+    "platform-path-install-smoke",
+    "platform-path-negative-controls",
+    "platform-paths",
+    "test",
+    "windows-arm64-compile",
+    "windows-hooks-compile",
+    "windows-msi",
+    "windows-worker-launcher-unit",
+}
+
+
 def heavy_gates_skipped_by_design(event: str, ref: str) -> bool:
     """True for the fast events: pull requests and pushes to branches."""
 
@@ -107,10 +142,21 @@ def evaluate(needs: dict[str, Any], event: str, ref: str = "") -> list[str]:
     full_matrix = code != "false"
     fast_event = heavy_gates_skipped_by_design(event, ref)
     scope = outputs.get("scope", "code")
-    if changes.get("result") == "success" and scope not in ("code", "tests"):
+    if changes.get("result") == "success" and scope not in ("code", "tests", VSCODE_SCOPE):
         errors.append(f"changes reported an invalid scope output {scope!r}")
     # Fail closed: only a well-formed tests scope on a fast event relaxes anything.
     tests_scope = full_matrix and scope == "tests" and fast_event
+
+    vscode_event = (event == "push" and ref.startswith("refs/heads/")) or (
+        event == "pull_request" and re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", ref) is not None
+    )
+    vscode_scope = code == "true" and scope == VSCODE_SCOPE and vscode_event
+    if scope == VSCODE_SCOPE:
+        if not vscode_scope:
+            errors.append("VS Code devDependency scope is only valid for a code-affecting branch push or PR")
+        for job in VSCODE_REQUIRED:
+            if job not in needs:
+                errors.append(f"ci-success must depend on {job} for VS Code devDependency scope")
 
     for job in sorted(needs):
         entry = needs[job]
@@ -120,6 +166,8 @@ def evaluate(needs: dict[str, Any], event: str, ref: str = "") -> list[str]:
         if result == "skipped" and job not in ALWAYS_REQUIRED and not full_matrix:
             continue
         if result == "skipped" and job in HEAVY_GATES and fast_event:
+            continue
+        if result == "skipped" and vscode_scope and job in VSCODE_SCOPE_SKIPPABLE:
             continue
         if result == "skipped" and tests_scope and job in TESTS_SCOPE_SKIPPABLE:
             platform = TESTS_SCOPE_SKIPPABLE[job]

@@ -26,8 +26,8 @@ on:
   # aggregate) run only for tag pushes, the weekly schedule and manual
   # dispatch; they are skipped on branch pushes and pull requests. The native
   # Linux gate (linux-sandbox-policy) is the only per-push coverage of
-  # Linux-only code and runs when code or tests change, plus drift/tag events.
-  # Non-build records-only pushes skip it. A tag run still requires every
+  # Linux-only changes and runs on full and test scopes, plus drift/tag events.
+  # A tag run still requires every
   # gate: scripts/ci_success.py accepts their `skipped` result only for
   # branch-push and pull-request events, and release.yml requires the tag
   # run's ci-success.
@@ -120,8 +120,10 @@ jobs:
       # test-only by path gets scope=tests (fmt/policy, Linux clippy and the
       # Linux test rows; macOS/Windows rows only for platform-specific test
       # paths). Tags, schedule, dispatch, an unresolvable base or any doubt
-      # keep scope=code, the full matrix. scripts/ci_scope.py owns the rules.
-      - name: Classify the change as tests or code
+      # keep scope=code, the full matrix. An independently verified VS Code
+      # devDependency patch retains editor, Windows default, and source gates.
+      # scripts/ci_scope.py owns the rules.
+      - name: Classify the build inputs
         id: scope
         if: steps.filter.outputs.code == 'true'
         env:
@@ -249,7 +251,7 @@ jobs:
   # vendor-npm/ manifest and archive bytes as an uncached one. release.yml
   # does not use this cache and always packs from the registry.
   corresponding-source:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (needs.changes.outputs.full == 'true' || needs.changes.outputs.scope == 'vscode-dev-deps')
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -375,7 +377,7 @@ jobs:
         run: python3 scripts/smoke-package-compliance.py ${{ matrix.channels }}
 
   vscode:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (needs.changes.outputs.full == 'true' || needs.changes.outputs.scope == 'vscode-dev-deps')
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -429,7 +431,7 @@ jobs:
           npm run sbom
 
   clippy:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox')
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     strategy:
       fail-fast: false
@@ -521,7 +523,7 @@ jobs:
           key: ${{ steps.fp.outputs.key }}
 
   test:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox')
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     strategy:
       fail-fast: false
@@ -733,7 +735,7 @@ jobs:
   # src/extras/js/skills/embed.rs is otherwise only compiled with warnings
   # allowed.
   all-features:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox')
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -820,7 +822,7 @@ jobs:
   # suite under the parallel runner on macOS too: a readiness race there is
   # invisible to the serial macOS row.
   parallel-test-smoke:
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox')
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     strategy:
       fail-fast: false
@@ -1115,7 +1117,7 @@ jobs:
           retention-days: 7
 
   windows-hooks-compile:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.windows == 'true' && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     strategy:
       fail-fast: false
@@ -1179,7 +1181,7 @@ jobs:
   # windows-11-arm runner. Compile only: the runtime checks run in the release
   # build-windows/archive-smoke jobs.
   windows-arm64-compile:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.windows == 'true' && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     runs-on: windows-11-arm
     timeout-minutes: 60
@@ -1209,7 +1211,7 @@ jobs:
         run: cargo test --locked --no-run
 
   linux-sandbox-policy:
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox')
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -1808,7 +1810,7 @@ jobs:
           if-no-files-found: error
 
   windows-worker-launcher-unit:
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.windows == 'true' && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 60

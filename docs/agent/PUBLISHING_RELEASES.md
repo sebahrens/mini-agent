@@ -288,8 +288,10 @@ A release is built and published only from a commit CI has passed:
   by design: non-build documentation, review artifacts, and repository metadata run the classifier,
   formatting/repository policy checks, and the aggregate. Test-only changes retain Linux tests and
   linting plus the native coverage selected by their platform paths and attributes; unrelated
-  packaging and integration jobs may be skipped. Production changes require the full applicable
-  matrix. See [CI change impact](https://github.com/sebahrens/mini-agent/blob/main/docs/development/ci-impact.md)
+  packaging and integration jobs may be skipped. Verified VS Code development dependency patch
+  updates run the editor, metadata, Windows default and Corresponding Source gates. Other
+  production changes require the full applicable matrix.
+  See [CI change impact](https://github.com/sebahrens/mini-agent/blob/main/docs/development/ci-impact.md)
   for the maintained input rules.
   `failure` and `cancelled` are never accepted. `scripts/ci_success.py` owns that decision.
   Adding a CI job without adding it to `ci-success` fails the workflow policy tests.
@@ -297,9 +299,8 @@ A release is built and published only from a commit CI has passed:
   `windows-general-sandbox-policy` and the `phase6-cross-platform-gate` aggregate) run only for tag
   pushes, the weekly schedule and manual `workflow_dispatch`; on pull requests and branch pushes
   they are skipped and `ci-success` accepts that. On a tag push they are required, so the tag run's
-  `ci-success` still proves them. The native Linux gate (`linux-sandbox-policy`) runs when code or
-  tests change, and for drift/tag coverage; non-build records-only pushes skip it. It supplies
-  per-change coverage of Linux-only code, which cannot be built on a Mac.
+  `ci-success` still proves them. The native Linux gate (`linux-sandbox-policy`) runs for the full
+  and test scopes and for drift/tag coverage. It provides per-change coverage of Linux-only code.
   The macOS gates are reproducible locally on a Mac. To run the full matrix without a tag, start
   the CI workflow manually (Actions > CI > Run workflow, scope `full`, or `gh workflow run ci.yml`).
 - The release workflow's first job, `verify-tag`, checks that the tagged commit is an ancestor of

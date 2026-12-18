@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import tempfile
@@ -291,6 +292,139 @@ class GitDiffTests(unittest.TestCase):
             self.assertEqual(expected, scope(native_added, native_deleted))
 
 
+class VsCodeDevDependencyScopeTests(unittest.TestCase):
+    @staticmethod
+    def package_files(patch):
+        version = f"6.4.{patch}"
+        manifest = {"version": "1.2.3", "contributes": {"commands": []},
+                    "devDependencies": {"vite": version}}
+        lock = {"version": "1.2.3", "lockfileVersion": 3, "packages": {
+            "": {"version": "1.2.3", "devDependencies": {"vite": version}},
+            "node_modules/vite": {
+                "version": version, "dev": True, "license": "MIT",
+                "resolved": f"https://registry.npmjs.org/vite/-/vite-{version}.tgz",
+                "integrity": "sha512-" + str(patch) * 86 + "==",
+            },
+            "node_modules/runtime": {"version": "1.0.0"},
+        }}
+        return {ci_scope.VSCODE_MANIFEST: json.dumps(manifest), ci_scope.VSCODE_LOCK: json.dumps(lock)}
+
+    def test_only_pinned_dev_patch_with_the_same_dependency_graph_qualifies(self):
+        baseline = self.package_files(5)
+        candidate = self.package_files(6)
+        self.assertTrue(ci_scope.vscode_dev_patch(baseline, candidate))
+        for path, keys, value in (
+            (ci_scope.VSCODE_MANIFEST, ("version",), "1.2.4"),
+            (ci_scope.VSCODE_MANIFEST, ("scripts",), {"install": "other-command"}),
+            (ci_scope.VSCODE_MANIFEST, ("devDependencies", "vite"), "^6.4.6"),
+            (ci_scope.VSCODE_MANIFEST, ("devDependencies", "new"), "1.2.3"),
+            (ci_scope.VSCODE_LOCK, ("version",), "1.2.4"),
+            (ci_scope.VSCODE_LOCK, ("lockfileVersion",), 2),
+            (ci_scope.VSCODE_LOCK, ("packages", "", "devDependencies", "vite"), "6.4.5"),
+            (ci_scope.VSCODE_LOCK, ("packages", "node_modules/vite", "dev"), 1),
+            (ci_scope.VSCODE_LOCK, ("packages", "node_modules/vite", "dependencies"), {"other": "*"}),
+            (ci_scope.VSCODE_LOCK, ("packages", "node_modules/vite", "resolved"), "https://other.invalid/vite"),
+            (ci_scope.VSCODE_LOCK, ("packages", "node_modules/vite", "integrity"), "sha512-invalid"),
+            (ci_scope.VSCODE_LOCK, ("packages", "node_modules/runtime", "version"), "1.1.0"),
+            (ci_scope.VSCODE_LOCK, ("packages", "node_modules/new"), {"dev": True}),
+        ):
+            with self.subTest(keys=keys, value=value):
+                tree = json.loads(candidate[path])
+                obj = tree
+                for key in keys[:-1]:
+                    obj = obj[key]
+                obj[keys[-1]] = value
+                self.assertFalse(ci_scope.vscode_dev_patch(baseline, {**candidate, path: json.dumps(tree)}))
+        self.assertFalse(ci_scope.vscode_dev_patch(candidate, baseline))
+        self.assertFalse(ci_scope.patch_increase("6.4.5", "6.5.0"))
+        self.assertFalse(ci_scope.patch_increase("6.4.5", "6.4.9007199254740992"))
+
+    def test_git_push_and_actual_pr_merge_are_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def run(cmd, **kwargs):
+                return subprocess.run(cmd, cwd=root, **kwargs)
+
+            def git(*args):
+                return run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+            def write(patch):
+                for name, body in self.package_files(patch).items():
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(body)
+
+            def commit():
+                git("add", "-A")
+                git("commit", "-qm", "fixture")
+                return git("rev-parse", "HEAD")
+
+            def scope(event, base, head, tested, ref=None):
+                if ref is None:
+                    ref = "refs/pull/1/merge" if event == "pull_request" else "refs/heads/main"
+                return ci_scope.resolve({"EVENT": event, "BASE_SHA": base, "HEAD_SHA": head,
+                                         "GITHUB_REF": ref, "GITHUB_SHA": tested}, run=run).scope
+
+            git("init", "-q")
+            git("config", "user.name", "CI Test")
+            git("config", "user.email", "ci@example.invalid")
+            write(5)
+            (root / ".beads").mkdir()
+            (root / ".beads/issues.jsonl").write_text("{}")
+            fork = commit()
+            write(6)
+            (root / ".beads/issues.jsonl").write_text('{"status":"closed"}')
+            proposed = commit()
+            narrow = ci_scope.VSCODE_SCOPE
+            self.assertEqual(narrow, scope("push", fork, proposed, proposed))
+            self.assertEqual("code", scope("push", fork, proposed, proposed, "refs/tags/v1"))
+            self.assertEqual("code", scope("push", fork, proposed, proposed, ""))
+            self.assertEqual("code", scope("workflow_dispatch", fork, proposed, proposed))
+            git("switch", "--detach", fork)
+            (root / "native.rs").write_text("fn main() {}")
+            target = commit()
+            git("merge", "--no-ff", "--no-commit", proposed)
+            merged = commit()
+            self.assertEqual(narrow, scope("pull_request", target, proposed, merged))
+            self.assertEqual("code", scope("pull_request", target, proposed, proposed))
+            self.assertEqual("code", scope("pull_request", target, proposed, merged, "refs/heads/main"))
+            (root / "native.rs").write_text("fn main() { panic!(); }")
+            git("commit", "-qam", "bad merge", "--amend")
+            self.assertEqual("code", scope("pull_request", target, proposed, git("rev-parse", "HEAD")))
+            git("switch", "--detach", proposed)
+            path = root / ci_scope.VSCODE_LOCK
+            path.write_text(path.read_text().replace('"lockfileVersion": 3', '"lockfileVersion": 2, "lockfileVersion": 3'))
+            invalid = commit()
+            self.assertEqual("code", scope("push", fork, invalid, invalid))
+            write(6)
+            path.unlink()
+            path.symlink_to("package.json")
+            symlink = commit()
+            self.assertEqual("code", scope("push", fork, symlink, symlink))
+
+    def test_aggregate_requires_narrow_gates_and_still_rejects_job_failures(self):
+        jobs = {job: {"result": "success"} for job in
+                (*ci_success.ALWAYS_REQUIRED, *ci_success.VSCODE_REQUIRED)}
+        jobs["changes"]["outputs"] = {"scope": ci_scope.VSCODE_SCOPE, "code": "true"}
+        jobs.update({job: {"result": "skipped"} for job in
+                     ci_success.VSCODE_SCOPE_SKIPPABLE | set(ci_success.HEAVY_GATES)})
+        def evaluate(needs, event="push", ref="refs/heads/main"):
+            return ci_success.evaluate(needs, event, ref)
+        self.assertEqual([], evaluate(jobs))
+        self.assertEqual([], evaluate(jobs, "pull_request", "refs/pull/1/merge"))
+        for job in (*ci_success.ALWAYS_REQUIRED, *ci_success.VSCODE_REQUIRED):
+            without_job = {name: entry for name, entry in jobs.items() if name != job}
+            self.assertTrue(any(job in error for error in evaluate(without_job)))
+            for result in ("skipped", "failure", "cancelled"):
+                self.assertTrue(any(job in error for error in evaluate({**jobs, job: {"result": result}})))
+        self.assertTrue(evaluate({**jobs, "clippy": {"result": "failure"}}))
+        self.assertTrue(evaluate({**jobs, "unexpected-new-gate": {"result": "skipped"}}))
+        for event, ref in (("push", "refs/tags/v1"), ("workflow_dispatch", "refs/heads/main"),
+                           ("schedule", "refs/heads/main")):
+            self.assertTrue(evaluate(jobs, event, ref))
+
+
 class WorkflowWiringTests(unittest.TestCase):
     def job(self, name: str) -> str:
         match = re.search(rf"(?ms)^  {re.escape(name)}:\n(?P<body>.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", WORKFLOW)
@@ -322,6 +456,22 @@ class WorkflowWiringTests(unittest.TestCase):
             with self.subTest(job=job):
                 for key in ("full", "macos", "windows"):
                     self.assertNotIn(f"outputs.{key}", condition)
+
+    def test_vscode_dev_scope_workflow_matches_aggregate_policy(self):
+        aggregate = self.job("ci-success").split("    runs-on:", 1)[0]
+        for job in ci_success.VSCODE_SCOPE_SKIPPABLE:
+            with self.subTest(job=job):
+                condition = self.job(job).splitlines()[0]
+                self.assertRegex(condition, r"outputs\.(full|macos) == 'true'|outputs\.scope != 'vscode-dev-deps'")
+                self.assertIn(f"      - {job}\n", aggregate)
+        for job in ("vscode", "corresponding-source"):
+            self.assertIn("outputs.full == 'true' || needs.changes.outputs.scope == 'vscode-dev-deps'",
+                          self.job(job).splitlines()[0])
+        self.assertIn("outputs.windows == 'true'", self.job("windows-default-compile").splitlines()[0])
+        for job in (*ci_success.ALWAYS_REQUIRED, *ci_success.VSCODE_REQUIRED):
+            self.assertIn(f"      - {job}\n", aggregate)
+        output = ci_scope.render(ci_scope.Scope(ci_scope.VSCODE_SCOPE, False, True))
+        self.assertIn("full=false\nmacos=false\nwindows=true\n", output)
 
     def test_macos_rows_follow_the_scope(self) -> None:
         for job in ("test", "parallel-test-smoke"):
