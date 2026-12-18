@@ -300,25 +300,27 @@ class WindowsGhCiTests(unittest.TestCase):
 
 def condition_value(
     expression: str, event: str, scope: str, code: str, ref: str = "refs/heads/main",
-    *, change_scope: str = "code",
+    *, change_scope: str = "code", tag_evidence: frozenset[str] = frozenset(),
 ) -> bool:
     """Evaluate only the workflow's closed job-selector expression vocabulary."""
     for operator in ("||", "&&"):
         terms = top_level_split(expression, operator)
         if len(terms) > 1:
             values = [
-                condition_value(term, event, scope, code, ref, change_scope=change_scope)
+                condition_value(term, event, scope, code, ref, change_scope=change_scope, tag_evidence=tag_evidence)
                 for term in terms
             ]
             return any(values) if operator == "||" else all(values)
     if expression.startswith("(") and expression.endswith(")"):
-        return condition_value(expression[1:-1], event, scope, code, ref, change_scope=change_scope)
-    if expression == "always()":
+        return condition_value(expression[1:-1], event, scope, code, ref, change_scope=change_scope, tag_evidence=tag_evidence)
+    if expression in ("always()", "!cancelled()"):
         return True
-    if expression == "startsWith(github.ref, 'refs/tags/')":
-        return ref.startswith("refs/tags/")
+    prefix = re.fullmatch(r"startsWith\(github\.ref, '(refs/tags/v?)'\)", expression)
+    if prefix:
+        return ref.startswith(prefix[1])
     match = re.fullmatch(
-        r"(github\.event_name|inputs\.scope|needs\.changes\.outputs\.(?:code|scope|full|macos|windows)) (==|!=) '([^']*)'",
+        r"(github\.event_name|inputs\.scope|needs\.changes\.(?:result|outputs\.(?:code|scope|full|macos|windows))"
+        r"|needs\.tag-ci-evidence\.(?:result|outputs\.(?:test|clippy)_evidence)) (==|!=) '([^']*)'",
         expression,
     )
     if match is None:
@@ -327,18 +329,22 @@ def condition_value(
     actual = {
         "github.event_name": event,
         "inputs.scope": scope,
+        "needs.changes.result": "success",
         "needs.changes.outputs.code": code,
         "needs.changes.outputs.scope": change_scope,
         "needs.changes.outputs.full": full,
         "needs.changes.outputs.macos": full,
         "needs.changes.outputs.windows": "true",
+        "needs.tag-ci-evidence.result": "success" if event == "push" and ref.startswith("refs/tags/v") else "skipped",
+        "needs.tag-ci-evidence.outputs.test_evidence": "evidence" if "test" in tag_evidence else "",
+        "needs.tag-ci-evidence.outputs.clippy_evidence": "evidence" if "clippy" in tag_evidence else "",
     }[match[1]]
     return (actual == match[3]) if match[2] == "==" else (actual != match[3])
 
 
 def admitted_jobs(
     workflow: str, event: str, scope: str, code: str, ref: str = "refs/heads/main",
-    *, change_scope: str = "code",
+    *, change_scope: str = "code", tag_evidence: frozenset[str] = frozenset(),
 ) -> set[str]:
     admitted = set()
     for job in workflow_jobs(workflow):
@@ -347,7 +353,7 @@ def admitted_jobs(
             if job != "changes":
                 raise AssertionError(f"unexpected unconditional job: {job}")
             admitted.add(job)
-        elif condition_value(first[len("if: "):], event, scope, code, ref, change_scope=change_scope):
+        elif condition_value(first[len("if: "):], event, scope, code, ref, change_scope=change_scope, tag_evidence=tag_evidence):
             admitted.add(job)
     return admitted
 
@@ -379,13 +385,17 @@ def validate_scope(workflow: str) -> None:
         "windows-general-sandbox-policy", "phase6-cross-platform-gate",
     }
     for event, ref, expected in (
-        ("push", "refs/heads/main", all_jobs - heavy),
-        ("pull_request", "refs/pull/1/merge", all_jobs - heavy),
+        ("push", "refs/heads/main", all_jobs - heavy - {"tag-ci-evidence"}),
+        ("pull_request", "refs/pull/1/merge", all_jobs - heavy - {"tag-ci-evidence"}),
         ("push", "refs/tags/v1.0.0", all_jobs),
-        ("workflow_dispatch", "refs/heads/main", all_jobs),
+        ("workflow_dispatch", "refs/heads/main", all_jobs - {"tag-ci-evidence"}),
     ):
         if admitted_jobs(workflow, event, "full", "true", ref) != expected:
             raise AssertionError(f"full code gate changed for {event} {ref}")
+    for evidence in (frozenset({"test"}), frozenset({"clippy"}), frozenset({"test", "clippy"})):
+        actual = admitted_jobs(workflow, "push", "full", "true", "refs/tags/v1.0.0", tag_evidence=evidence)
+        if actual != all_jobs - evidence:
+            raise AssertionError(f"tag evidence may replace only its own matrix: {sorted(evidence)}")
     editor_jobs = {"changes", "fmt", "vscode", "windows-default-compile", "corresponding-source", "ci-success"}
     for event, ref in (("push", "refs/heads/main"), ("pull_request", "refs/pull/1/merge")):
         if admitted_jobs(workflow, event, "full", "true", ref, change_scope="vscode-dev-deps") != editor_jobs:
