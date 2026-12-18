@@ -298,28 +298,48 @@ class WindowsGhCiTests(unittest.TestCase):
 
 
 
-def condition_value(expression: str, event: str, scope: str, code: str, ref: str = "refs/heads/main") -> bool:
+def condition_value(
+    expression: str, event: str, scope: str, code: str, ref: str = "refs/heads/main",
+    *, change_scope: str = "code",
+) -> bool:
     """Evaluate only the workflow's closed job-selector expression vocabulary."""
     for operator in ("||", "&&"):
         terms = top_level_split(expression, operator)
         if len(terms) > 1:
-            values = [condition_value(term, event, scope, code, ref) for term in terms]
+            values = [
+                condition_value(term, event, scope, code, ref, change_scope=change_scope)
+                for term in terms
+            ]
             return any(values) if operator == "||" else all(values)
     if expression.startswith("(") and expression.endswith(")"):
-        return condition_value(expression[1:-1], event, scope, code, ref)
+        return condition_value(expression[1:-1], event, scope, code, ref, change_scope=change_scope)
     if expression == "always()":
         return True
     if expression == "startsWith(github.ref, 'refs/tags/')":
         return ref.startswith("refs/tags/")
-    match = re.fullmatch(r"(github\.event_name|inputs\.scope|needs\.changes\.outputs\.(?:code|full|macos|windows)) (==|!=) '([^']*)'", expression)
+    match = re.fullmatch(
+        r"(github\.event_name|inputs\.scope|needs\.changes\.outputs\.(?:code|scope|full|macos|windows)) (==|!=) '([^']*)'",
+        expression,
+    )
     if match is None:
         raise AssertionError(f"unsupported selector expression: {expression!r}")
-    # The test-impact scope outputs (mini-agent-m7wn5) default to 'true' (full matrix).
-    actual = {"github.event_name": event, "inputs.scope": scope, "needs.changes.outputs.code": code}.get(match[1], "true")
+    full = str(change_scope != "vscode-dev-deps").lower()
+    actual = {
+        "github.event_name": event,
+        "inputs.scope": scope,
+        "needs.changes.outputs.code": code,
+        "needs.changes.outputs.scope": change_scope,
+        "needs.changes.outputs.full": full,
+        "needs.changes.outputs.macos": full,
+        "needs.changes.outputs.windows": "true",
+    }[match[1]]
     return (actual == match[3]) if match[2] == "==" else (actual != match[3])
 
 
-def admitted_jobs(workflow: str, event: str, scope: str, code: str, ref: str = "refs/heads/main") -> set[str]:
+def admitted_jobs(
+    workflow: str, event: str, scope: str, code: str, ref: str = "refs/heads/main",
+    *, change_scope: str = "code",
+) -> set[str]:
     admitted = set()
     for job in workflow_jobs(workflow):
         first = job_body(workflow, job).splitlines()[0].strip()
@@ -327,7 +347,7 @@ def admitted_jobs(workflow: str, event: str, scope: str, code: str, ref: str = "
             if job != "changes":
                 raise AssertionError(f"unexpected unconditional job: {job}")
             admitted.add(job)
-        elif condition_value(first[len("if: "):], event, scope, code, ref):
+        elif condition_value(first[len("if: "):], event, scope, code, ref, change_scope=change_scope):
             admitted.add(job)
     return admitted
 
@@ -366,6 +386,10 @@ def validate_scope(workflow: str) -> None:
     ):
         if admitted_jobs(workflow, event, "full", "true", ref) != expected:
             raise AssertionError(f"full code gate changed for {event} {ref}")
+    editor_jobs = {"changes", "fmt", "vscode", "windows-default-compile", "corresponding-source", "ci-success"}
+    for event, ref in (("push", "refs/heads/main"), ("pull_request", "refs/pull/1/merge")):
+        if admitted_jobs(workflow, event, "full", "true", ref, change_scope="vscode-dev-deps") != editor_jobs:
+            raise AssertionError(f"VS Code dev dependency gate changed for {event} {ref}")
     for scope in ("windows-command-family", "windows-session-storage", "windows-general-sandbox", "unknown", ""):
         if "ci-success" in admitted_jobs(workflow, "workflow_dispatch", scope, "true"):
             raise AssertionError("partial or unknown manual scope must not publish ci-success")
