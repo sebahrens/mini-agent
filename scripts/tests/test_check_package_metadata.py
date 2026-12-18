@@ -1060,6 +1060,23 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
         self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', tag_steps)
         self.assertIn("python3 scripts/verify_release_ci.py", steps)
 
+    def test_verify_ci_requires_only_ancestry_and_complete_candidate_sets(self) -> None:
+        required = ["verify-tag", "checksums", "vscode-candidates", "windows-installer"]
+        self.assertCountEqual(required, self.jobs["verify-ci"]["needs"])
+        current = "needs: [" + ", ".join(required) + "]"
+        invalid_needs = (
+            [need for need in required if need != removed] for removed in required
+        )
+        for needs in (*invalid_needs, [*required, "package-metadata"], [*required, "checksums"]):
+            with self.subTest(needs=needs):
+                workflow = self.workflow.replace(
+                    current, "needs: [" + ", ".join(needs) + "]", 1
+                )
+                self.assertNotEqual(self.workflow, workflow)
+                self.assertTrue(
+                    any("verify-ci must depend exactly" in error for error in self.errors(workflow))
+                )
+
     def test_missing_verify_ci_job_is_rejected(self) -> None:
         workflow = self.workflow.replace("  verify-ci:\n", "  unrelated-gate:\n", 1)
 
@@ -1105,6 +1122,12 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
 
         self.assertTrue(
             any("checksums must not run after a failed release gate" in error for error in errors)
+        )
+
+    def test_verify_ci_must_skip_if_candidate_packaging_fails(self) -> None:
+        workflow = self.workflow.replace("  verify-ci:\n", "  verify-ci:\n    if: always()\n", 1)
+        self.assertTrue(
+            any("verify-ci must not run after a failed release gate" in error for error in self.errors(workflow))
         )
 
     def test_verify_ci_without_ancestry_check_or_extra_permission_is_rejected(self) -> None:

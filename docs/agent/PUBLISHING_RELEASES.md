@@ -311,11 +311,12 @@ A release is built and published only from a commit CI has passed:
   native containment, dependency and release-specific checks, and publication still requires the
   tag run's `ci-success`.
 - The release workflow's first job, `verify-tag`, checks that the tagged commit is an ancestor of
-  `origin/main` and that the embedded model catalog is current. The read-only candidate jobs and
-  `verify-ci` then run in parallel. The release build jobs provide the exact platform archives that
-  native smoke, VSIX packaging and MSI packaging reuse within the same workflow run.
-- `verify-ci` waits up to 150 minutes for a successful `ci-success` from the CI run started by the
-  same tag push. A branch push can skip parts of the matrix, so only the tag run qualifies.
+  `origin/main` and that the embedded model catalog is current. The read-only candidate jobs run
+  alongside the separate tag CI workflow. Release build jobs provide the exact platform archives
+  that native smoke, VSIX packaging and MSI packaging reuse within the same workflow run.
+- `verify-ci` starts after ancestry and the archive, VSIX and MSI candidate sets have passed.
+  A failed packaging job skips the waiter. Once started, the waiter checks for a successful
+  `ci-success` from the same tag push for up to 150 minutes. Only the tag CI run qualifies.
 - `publish-release` requires both that CI result and the complete candidate set. It verifies the
   archive, VSIX and MSI manifests before attestation and runs in the protected `release` deployment
   environment.

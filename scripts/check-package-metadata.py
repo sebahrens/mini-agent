@@ -629,6 +629,7 @@ RELEASE_TAG_GATE_FRAGMENTS = (
     "python3 scripts/check_catalog_age.py --max-days 45",
 )
 RELEASE_CI_GATE_JOB = "verify-ci"
+RELEASE_CI_GATE_NEEDS = ("verify-tag", "checksums", "vscode-candidates", "windows-installer")
 RELEASE_CI_GATE_FRAGMENTS = (
     "python3 scripts/verify_release_ci.py",
     "GH_TOKEN: ${{ github.token }}",
@@ -676,8 +677,17 @@ def validate_release_ci_gate(text: str) -> list[str]:
     gate = jobs.get(RELEASE_CI_GATE_JOB)
     if not isinstance(gate, dict):
         return errors + ["release workflow must define a verify-ci job for the tag's CI run"]
-    if _job_needs(gate) != [RELEASE_TAG_GATE_JOB] or "if" in gate:
-        errors.append("release workflow verify-ci must depend only on verify-tag")
+    gate_needs = gate.get("needs")
+    if (
+        not isinstance(gate_needs, list)
+        or len(gate_needs) != len(RELEASE_CI_GATE_NEEDS)
+        or any(need not in gate_needs for need in RELEASE_CI_GATE_NEEDS)
+        or "if" in gate
+    ):
+        errors.append(
+            f"release workflow verify-ci must depend exactly on {RELEASE_CI_GATE_NEEDS} "
+            "and run only after they succeed"
+        )
     if gate.get("permissions") != RELEASE_CI_GATE_PERMISSIONS:
         errors.append(
             "release workflow verify-ci permissions must be exactly "

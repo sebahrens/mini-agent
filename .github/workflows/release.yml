@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   # Keep candidate generation read-only and require main ancestry before it
-  # starts. CI verification runs in parallel and gates the privileged publisher.
+  # starts. Tag CI runs in a separate workflow while candidates are built.
   verify-tag:
     name: Verify release tag and model catalog
     runs-on: ubuntu-latest
@@ -42,7 +42,8 @@ jobs:
 
   verify-ci:
     name: Verify CI passed for the tagged commit
-    needs: verify-tag
+    # A packaging failure skips polling. The exact tag CI still gates publication.
+    needs: [verify-tag, checksums, vscode-candidates, windows-installer]
     runs-on: ubuntu-latest
     timeout-minutes: 160
     permissions:
