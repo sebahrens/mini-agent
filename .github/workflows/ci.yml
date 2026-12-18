@@ -1031,6 +1031,15 @@ jobs:
           $exit = $LASTEXITCODE
           $result | ForEach-Object { Write-Host $_ }
           if ($exit -ne 0 -or -not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) { throw 'Native read-only session import DACL refusal failed' }
+      - name: Verify slash picker stability on Windows
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-session-storage'
+        shell: pwsh
+        run: |
+          $test = 'ui::app::permission_loop_tests::stationary_slash_picker_stays_visible_during_running_ticks'
+          $result = @(& cargo test --locked --bin mini-agent -- $test --exact --test-threads=1)
+          $exit = $LASTEXITCODE
+          $result | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0 -or -not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) { throw 'Windows slash picker regression failed or was not discovered' }
       - name: Test native one MiB App event loops
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-session-storage'
         shell: pwsh

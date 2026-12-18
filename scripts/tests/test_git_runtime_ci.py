@@ -228,8 +228,14 @@ class GitRuntimeCiTests(unittest.TestCase):
         self.assertEqual(step["shell"], "bash")
         command = step["run"].replace("\\\n", " ")
         self.assertIn("set -euo pipefail", command)
-        self.assertIn("sudo apt-get update", command)
-        installed = command.split("sudo apt-get install --yes --no-install-recommends", 1)[1].split()
+        self.assertIn("sources=/etc/apt/sources.list.d/ubuntu.sources", command)
+        self.assertIn("sources=/etc/apt/sources.list\n", command)
+        self.assertIn('test -s "$sources"', command)
+        self.assertIn("""apt_options=(-o "Dir::Etc::sourcelist=$sources" -o 'Dir::Etc::sourceparts=-')""", command)
+        apt = 'sudo apt-get "${apt_options[@]}"'
+        self.assertEqual(command.count("sudo apt-get"), 2)
+        self.assertIn(apt + " update", command)
+        installed = command.split(apt + " install --yes --no-install-recommends", 1)[1].split()
         self.assertEqual(set(installed), {"build-essential", "patch", "pkg-config", "libcurl4-openssl-dev", "zlib1g-dev", "libexpat1-dev", "libssl-dev"})
         for forbidden in ("cargo ", "build-git-runtime.py", "HOME=", "continue-on-error"):
             self.assertNotIn(forbidden, command)

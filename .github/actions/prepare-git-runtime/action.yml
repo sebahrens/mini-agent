@@ -17,8 +17,16 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        sudo apt-get update
-        sudo apt-get install --yes --no-install-recommends \
+        # All prerequisites come from Ubuntu. A failing third-party feed on
+        # the runner should not break either refresh or package selection.
+        sources=/etc/apt/sources.list.d/ubuntu.sources
+        if [[ ! -r "$sources" ]]; then
+          sources=/etc/apt/sources.list
+        fi
+        test -s "$sources"
+        apt_options=(-o "Dir::Etc::sourcelist=$sources" -o 'Dir::Etc::sourceparts=-')
+        sudo apt-get "${apt_options[@]}" update
+        sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends \
           build-essential patch pkg-config libcurl4-openssl-dev \
           zlib1g-dev libexpat1-dev libssl-dev
 

@@ -6,6 +6,12 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.12.3] - 2026-12-18
+
+### Fixed
+
+- Slash command suggestions stay visible while an agent is working. Pausing on a partial command such as `/mod` no longer causes the transcript to flash through the list. The spinner continues to update while the agent waits for a response.
+
 ## [1.12.2] - 2026-12-18
 
 This release includes the changes since v1.10.4, the previous public release. The
