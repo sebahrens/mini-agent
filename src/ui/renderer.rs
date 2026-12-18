@@ -1129,6 +1129,7 @@ pub struct Renderer {
     /// Dirty-region tracking: explicit invalidation flags plus snapshots of
     /// the state recorded after the last successful draw of each region.
     chat_dirty: bool,
+    picker_visible: bool,
     last_chat_snapshot: Option<ChatSnapshot>,
     /// Key of what each chat row on screen shows (see `render_viewport`),
     /// valid for `painted_geometry`; `None` forces a full chat repaint.
@@ -1305,6 +1306,7 @@ impl Renderer {
             prompt_memo: std::cell::RefCell::new(None),
             prompt_generation: std::cell::Cell::new(0),
             chat_dirty: true,
+            picker_visible: false,
             last_chat_snapshot: None,
             painted_rows: Vec::new(),
             painted_geometry: None,
@@ -1850,33 +1852,22 @@ impl Renderer {
         Ok(size)
     }
 
-    #[cfg(test)]
-    pub(crate) fn draw_captured_picker(
-        &mut self,
-        paint: impl FnOnce(u16) -> io::Result<()>,
-    ) -> Option<io::Result<()>> {
-        let bytes = self.test_output.as_ref()?.clone();
-        if super::pickers::test_surface::native_only() {
-            return None;
-        }
-        let size = match self.checked_draw_size() {
-            Ok(size) => size,
-            Err(error) => return Some(Err(error)),
-        };
-        let floor = self.picker_floor_row();
-        Some(super::pickers::test_surface::capture(bytes, size, || {
-            paint(floor)
-        }))
-    }
-
     pub(crate) fn draw_picker_with(
         &mut self,
         paint: impl FnOnce(&mut dyn std::io::Write, u16, u16, Option<Color>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let (cols, _) = self.checked_draw_size()?;
+        let size = self.checked_draw_size()?;
         let floor = self.picker_floor_row();
         let bg = self.chat_bg;
-        self.frame(|this| paint(&mut frame_out!(this), cols, floor, bg))
+        let draw = |this: &mut Self| paint(&mut frame_out!(this), size.0, floor, bg);
+        // Keep captured commands ANSI-only, but use the real frame writer.
+        #[cfg(test)]
+        if let Some(bytes) = self.test_output.clone()
+            && !super::pickers::test_surface::native_only()
+        {
+            return super::pickers::test_surface::capture(bytes, size, || self.frame(draw));
+        }
+        self.frame(draw)
     }
 
     pub(crate) fn max_line_width(&self) -> usize {
@@ -1984,7 +1975,15 @@ impl Renderer {
         if top < end {
             self.painted_rows[top..end].fill(UNKNOWN_ROW);
         }
-        self.chat_dirty = true;
+        // Covered rows need restoration at the next UI refresh. They
+        // are not new chat and must not schedule another stream tick.
+        self.picker_visible = true;
+    }
+
+    pub(crate) fn uncover_picker(&mut self) {
+        if std::mem::take(&mut self.picker_visible) {
+            self.chat_dirty = true;
+        }
     }
 
     /// Forget the announced title activity: a suspended and resumed terminal
@@ -2550,6 +2549,11 @@ impl Renderer {
     }
 
     fn render_viewport_in_frame(&mut self) -> io::Result<()> {
+        // A direct stream paint would erase suggestions before App can
+        // draw them again. Leave the feed pending for refresh_display.
+        if self.picker_visible {
+            return Ok(());
+        }
         self.reconcile_feed_retention();
         if !self.chat_needs_redraw() {
             return Ok(());
@@ -6160,6 +6164,7 @@ mod picker_overlay_tests {
         let refresh = |renderer: &mut Renderer, input: &str| {
             renderer
                 .frame(|r| {
+                    r.uncover_picker();
                     r.sync_input_height(input)?;
                     r.render_viewport()?;
                     r.draw_bottom(input, input.len(), &[], 0, false)

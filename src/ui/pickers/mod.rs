@@ -32,17 +32,6 @@ fn picker_command<C: crossterm::Command + std::fmt::Display>(
     }
 }
 
-/// Geometry and writer of the test picker surface. Production pickers draw
-/// only through `Renderer::draw_picker_with`, which owns both.
-#[cfg(test)]
-pub(crate) fn picker_size() -> std::io::Result<(u16, u16)> {
-    test_surface::size()
-}
-#[cfg(test)]
-pub(crate) fn picker_writer() -> impl std::io::Write {
-    test_surface::writer()
-}
-
 /// Fuzzy-rank an already-lowercased `item_l` against a lowercase `query_l`:
 /// a substring scores above a subsequence, and boundaries and early
 /// positions score higher. Callers that filter many candidates lowercase

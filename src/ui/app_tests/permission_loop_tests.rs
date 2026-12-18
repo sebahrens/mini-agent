@@ -2023,6 +2023,56 @@ async fn queued_scrolls_and_keys_are_applied_in_order_with_one_frame() {
     );
 }
 
+#[tokio::test]
+async fn stationary_slash_picker_stays_visible_during_running_ticks() {
+    let root = crate::tests::OwnedTestDirectory::new("picker-running-ticks");
+    let _environment = environment(&root);
+    let cli = crate::cli::Cli {
+        no_session: true,
+        no_tools: true,
+        no_sandbox: true,
+        ..Default::default()
+    };
+    let cfg = fixture_config();
+    let workspace = Arc::new(crate::paths::WorkspaceBinding::capture(root.path()).unwrap());
+    let mut context = crate::context::load(true).for_workspace_binding(true, &workspace);
+    let mut session = Session::new("permission-fixture", "test-model", 128_000, "");
+    let mut app = fixture_app(fixture_ui(
+        &cli,
+        &cfg,
+        &mut session,
+        &mut context,
+        workspace,
+    ));
+    app.run.is_running = true;
+    app.input.buffer = "/mod".into();
+    app.input.cursor = app.input.buffer.len();
+    app.input.reopen_command_picker_for_slash_word();
+    let capture = app.renderer.capture_bytes();
+    app.refresh().unwrap();
+    assert!(!app.renderer.chat_needs_redraw());
+    capture.lock().unwrap().clear();
+    app.handle_agent_stream_event(AgentEvent::Token("new transcript line\n".into()))
+        .await
+        .unwrap();
+    {
+        let bytes = capture.lock().unwrap();
+        let output = String::from_utf8_lossy(&bytes);
+        assert_eq!(output.matches("\x1b[?2026h").count(), 1);
+        assert_eq!(output.matches("\x1b[?2026l").count(), 1);
+        assert!(output.find("new transcript line").unwrap() < output.find("/model").unwrap());
+        assert!(output.ends_with("\x1b[?2026l"));
+    }
+    assert!(!app.renderer.chat_needs_redraw());
+    capture.lock().unwrap().clear();
+    drain(&mut app).await;
+    assert!(!String::from_utf8_lossy(&capture.lock().unwrap()).contains("/model"));
+    app.input.picker = None;
+    app.refresh().unwrap();
+    assert!(String::from_utf8_lossy(&capture.lock().unwrap()).contains("new transcript line"));
+    app.run.is_running = false;
+}
+
 /// Streaming one-line tokens faster than the stream interval repaints by
 /// time, not per token, and the throttled tail is still painted promptly
 /// by the event loop's persistent running tick.

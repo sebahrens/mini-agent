@@ -2005,10 +2005,12 @@ impl<'a> App<'a> {
                     let now = std::time::Instant::now();
                     let spinner_due = self.loop_state.running_tick.fired(now);
                     self.renderer.feed_mut().tick_reasoning_at(now);
-                    if self.renderer.paint_pending_chat()?
-                        && self.input.picker.as_ref().is_some_and(|picker| picker.active())
-                    {
-                        self.refresh()?;
+                    if self.input.picker.as_ref().is_some_and(Picker::active) {
+                        if self.renderer.chat_needs_redraw() {
+                            self.refresh()?;
+                        }
+                    } else {
+                        self.renderer.paint_pending_chat()?;
                     }
                     if spinner_due {
                         self.renderer.tick_spinner()?;
@@ -4072,9 +4074,8 @@ impl<'a> App<'a> {
         // This measured large child is unrelated to input, but its inline
         // storage inflated every event-loop poll.
         crate::startup::heap_future(|| self.handle_agent_event(event)).await?;
-        // Streaming paints the chat directly and would leave an open picker
-        // erased until the next key; repaint it. A run-state change repaints
-        // the bottom region so the idle prompt replaces the spinner.
+        // Stream paints under an overlay wait for a coordinated refresh.
+        // A run-state change also replaces the spinner or idle prompt.
         if was_running != self.run.is_running
             || self
                 .input

@@ -152,7 +152,10 @@ pub(crate) enum NativeWriter<'a> {
     Fault,
 }
 pub(crate) fn native_writer(writer: &mut dyn Write) -> NativeWriter<'_> {
-    if STATE.with(|state| state.borrow().fault) {
+    if STATE.with(|state| {
+        let state = state.borrow();
+        state.fault && state.surface.is_none()
+    }) {
         NativeWriter::Fault
     } else {
         NativeWriter::Renderer(writer)
@@ -226,6 +229,7 @@ fn captured_picker_messages_lists_and_unwind_restore_the_native_fault() {
         }
     }
     capture(bytes.clone(), (30, 12), || {
+        assert_eq!(size().unwrap(), (30, 12));
         let captured = command(NoNativeCommand);
         assert_eq!(captured.to_string(), "owned-command");
         #[cfg(windows)]

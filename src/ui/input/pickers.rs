@@ -98,10 +98,6 @@ impl Picker {
         &mut self,
         renderer: &mut crate::ui::renderer::Renderer,
     ) -> std::io::Result<()> {
-        #[cfg(test)]
-        if let Some(result) = renderer.draw_captured_picker(|floor| self.draw(floor)) {
-            return result;
-        }
         renderer.draw_picker_with(|writer, cols, floor, bg| {
             #[cfg(test)]
             let mut writer = crate::ui::pickers::test_surface::native_writer(writer);
@@ -109,15 +105,6 @@ impl Picker {
             let writer: &mut dyn std::io::Write = &mut writer;
             self.draw_to(writer, cols, floor, bg)
         })
-    }
-
-    /// Draw on the test picker surface (captured, or the controlled native
-    /// writer) so the overlay ends just above `floor_row`.
-    #[cfg(test)]
-    pub fn draw(&mut self, floor_row: u16) -> std::io::Result<()> {
-        let (cols, _) = crate::ui::pickers::picker_size()?;
-        let mut writer = crate::ui::pickers::picker_writer();
-        self.draw_to(&mut writer, cols, floor_row, None)
     }
 
     /// Draw the overlay into `out` so it ends just above `floor_row`, the

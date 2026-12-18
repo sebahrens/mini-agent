@@ -219,40 +219,24 @@ pub(crate) fn refresh_display(
     btw: BtwStats,
     cron_label: Option<&str>,
 ) -> io::Result<()> {
-    // The chat and bottom regions go out as one synchronized frame: one
-    // write and flush per refresh instead of one per painted row. The frame
-    // closes before a picker draws, because pickers write their overlay
-    // directly and must land on top of it.
-    // A permission, question or chain prompt owns the bottom area and the keys,
-    // so an open picker (for a draft that is not on screen) stays undrawn until
-    // the prompt closes. Its rows already painted above the prompt are marked
-    // for repaint once, when the prompt appears.
-    let prompt_open = renderer.permission_prompt.is_some() || renderer.chain_prompt.is_some();
-    if prompt_open {
-        if !input.picker_hidden && input.picker.as_ref().is_some_and(|p| p.active()) {
-            renderer.overlay_painted_above_picker_floor();
-            input.picker_hidden = true;
+    // Restore covered rows, paint any new overlay and return the caret in
+    // one synchronized update. A prompt temporarily owns the picker area.
+    renderer.frame(|renderer| {
+        renderer.uncover_picker();
+        draw_main_frame(renderer, input, ui, run, chain, btw, cron_label)?;
+        if renderer.permission_prompt.is_none()
+            && renderer.chain_prompt.is_none()
+            && let Some(picker) = input.picker.as_mut()
+        {
+            let was_active = picker.active();
+            picker.draw_with_renderer(renderer)?;
+            if was_active {
+                renderer.restore_bottom_cursor()?;
+                renderer.overlay_painted_above_picker_floor();
+            }
         }
-    } else {
-        input.picker_hidden = false;
-    }
-    renderer.frame(|renderer| draw_main_frame(renderer, input, ui, run, chain, btw, cron_label))?;
-    if prompt_open {
-        return Ok(());
-    }
-    if let Some(ref mut picker) = input.picker {
-        let was_active = picker.active();
-        picker.draw_with_renderer(renderer)?;
-        if was_active {
-            // Drawing the list moved the caret; put it back in the input.
-            renderer.restore_bottom_cursor()?;
-            // The picker painted over chat rows just above its floor, which
-            // the row tracking cannot see; repaint that band next frame so a
-            // closing picker never leaves remnants behind.
-            renderer.overlay_painted_above_picker_floor();
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Paint the chat viewport and the bottom region (input and statusline) of one
