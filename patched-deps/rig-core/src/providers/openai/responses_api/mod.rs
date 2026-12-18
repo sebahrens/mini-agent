@@ -27,6 +27,7 @@ use crate::one_or_many::string_or_one_or_many;
 
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::{OneOrMany, completion, message};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use tracing::{Instrument, Level, enabled, info_span};
@@ -708,35 +709,52 @@ where
 }
 
 /// The definition of a tool response, repurposed for OpenAI's Responses API.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct ResponsesToolDefinition {
     /// The type of tool.
     #[serde(rename = "type")]
     pub kind: String,
     /// Tool name
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub name: String,
     /// Parameters - this should be a JSON schema. Strict function tools must use OpenAI's supported strict schema subset.
-    #[serde(default, skip_serializing_if = "is_json_null")]
+    #[serde(default)]
     pub parameters: serde_json::Value,
     /// Whether to use strict mode. Disabled by default; opt in with [`Self::with_strict`]
     /// or [`GenericResponsesCompletionModel::with_strict_tools`].
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default)]
     pub strict: bool,
     /// Tool description.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub description: String,
     /// Additional provider-specific configuration for hosted tools.
-    #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
+    #[serde(flatten, default)]
     pub config: Map<String, Value>,
 }
 
-fn is_json_null(value: &Value) -> bool {
-    value.is_null()
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
+impl Serialize for ResponsesToolDefinition {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("type", &self.kind)?;
+        if !self.name.is_empty() {
+            map.serialize_entry("name", &self.name)?;
+        }
+        if !self.parameters.is_null() {
+            map.serialize_entry("parameters", &self.parameters)?;
+        }
+        // Responses can normalize function schemas when strict is omitted.
+        // Hosted tools do not have a strict field.
+        if self.kind == "function" {
+            map.serialize_entry("strict", &self.strict)?;
+        }
+        if !self.description.is_empty() {
+            map.serialize_entry("description", &self.description)?;
+        }
+        for (key, value) in &self.config {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 impl ResponsesToolDefinition {
@@ -2729,7 +2747,7 @@ mod tests {
         assert!(tool.parameters.get("additionalProperties").is_none());
 
         let serialized = serde_json::to_value(tool).expect("tool should serialize");
-        assert!(serialized.get("strict").is_none());
+        assert_eq!(serialized["strict"], json!(false));
     }
 
     #[test]
@@ -2743,6 +2761,7 @@ mod tests {
         assert!(tool.strict);
         assert_eq!(tool.parameters["additionalProperties"], json!(false));
         assert_eq!(tool.parameters["required"], json!(["location", "unit"]));
+        assert_eq!(serde_json::to_value(tool).unwrap()["strict"], json!(true));
     }
 
     fn request_with_preamble(preamble: &str) -> completion::CompletionRequest {

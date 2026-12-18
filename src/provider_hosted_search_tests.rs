@@ -319,3 +319,191 @@ fn hosted_search_cost_rate_is_validated_and_needs_project_trust() {
         serde_json::from_value(json!({"hosted_web_search_cost_per_1k": 2.0})).unwrap();
     assert_eq!(snake.hosted_web_search_cost_per_1k, Some(2.0));
 }
+
+#[tokio::test]
+async fn openai_responses_optional_arguments_work_on_the_wire() {
+    use crate::agent::tools::{ask_user::AskUserTool, grep::GrepTool, read::ReadTool};
+    use crate::tests::support::loopback_http::asynchronous::{accept_request, bind, respond};
+    use futures::StreamExt;
+    use rig::completion::{AssistantContent, CompletionModel, ToolDefinition};
+    use rig::streaming::StreamedAssistantContent;
+    use rig::tool::ToolDyn;
+
+    let root = crate::tests::OwnedTestDirectory::new("responses-optional");
+    let marker = "responses optional fixture marker";
+    std::fs::write(
+        root.path().join("sample.txt"),
+        format!("{marker}\nsecond line\n"),
+    )
+    .unwrap();
+    let read = ReadTool::new(None, None, None, 100).with_workspace(root.path());
+    let grep = GrepTool::new(None, None, 100).with_workspace(root.path());
+    let question = AskUserTool::new(None, Default::default());
+    let definitions: Vec<_> = [&read as &dyn ToolDyn, &grep, &question]
+        .into_iter()
+        .map(|tool| ToolDefinition {
+            name: tool.name(),
+            description: tool.description(),
+            parameters: tool.parameters(),
+        })
+        .collect();
+    // Retain coverage of schemas containing oneOf, as in the reported client.
+    let legacy_question = json!({
+        "type":"object",
+        "properties":{"question":{"type":"string"}, "questions":{"type":"array"}},
+        "oneOf":[{"required":["question"]},{"required":["questions"]}]
+    });
+    let hosted = json!({"type":"web_search","search_context_size":"low"});
+
+    for streaming in [false, true] {
+        let (listener, base_url) = bind().await;
+        let config: Config = serde_json::from_value(json!({
+            "custom_providers":{"responses-fixture":{
+                "provider_type":"openai",
+                "base_url":format!("{base_url}/v1"),
+                "api_style":"responses"
+            }}
+        }))
+        .unwrap();
+        let client = create_client(
+            "responses-fixture",
+            Some("fake"),
+            config.custom_providers_map(),
+            None,
+        )
+        .unwrap();
+        let AnyModel::OpenAI(OpenAiModel::Responses(model)) = client.completion_model("gpt-test")
+        else {
+            panic!("expected the production Responses model");
+        };
+        let request = model
+            .completion_request("Read and search the sample file")
+            .tools(definitions.clone())
+            .additional_params(json!({"tools":[hosted, {
+                "type":"function","name":"legacy_question","parameters":legacy_question
+            }]}))
+            .build();
+
+        let serve = async {
+            let (mut socket, request) = accept_request(&listener).await;
+            assert_eq!(
+                request.head.lines().next(),
+                Some("POST /v1/responses HTTP/1.1")
+            );
+            let wire = request.json();
+            assert_eq!(wire["stream"].as_bool().unwrap_or(false), streaming);
+            let tools = wire["tools"].as_array().unwrap();
+            let function = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+            for definition in &definitions {
+                let tool = function(&definition.name);
+                assert_eq!(tool["strict"], false, "{tool}");
+                assert_eq!(tool["parameters"], definition.parameters);
+            }
+            assert_eq!(function("legacy_question")["strict"], false);
+            assert_eq!(function("legacy_question")["parameters"], legacy_question);
+            assert_eq!(
+                tools.iter().find(|tool| tool["type"] == "web_search"),
+                Some(&hosted)
+            );
+
+            // The fixture emits required-only arguments after verifying that the wire
+            // schema explicitly opts out of the gateway's strict normalization.
+            assert_eq!(function("read")["parameters"]["required"], json!(["path"]));
+            assert_eq!(
+                function("grep")["parameters"]["required"],
+                json!(["pattern"])
+            );
+            let calls = [
+                ("read", json!({"path":"sample.txt"})),
+                ("grep", json!({"pattern":marker})),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, args))| {
+                json!({
+                    "type":"function_call","id":format!("fc_{index}"),
+                    "call_id":format!("call_{index}"),"name":name,
+                    "arguments":args.to_string(),"status":"completed"
+                })
+            })
+            .collect::<Vec<_>>();
+            let response = json!({
+                "id":"resp_fixture","object":"response","created_at":0,
+                "status":"completed","model":"gpt-test","output":calls
+            });
+            let (kind, body) = if streaming {
+                let mut sse = String::new();
+                for (index, item) in calls.iter().enumerate() {
+                    sse.push_str(&format!(
+                        "data: {}\n\n",
+                        json!({
+                            "type":"response.output_item.done","output_index":index,
+                            "sequence_number":index,"item":item
+                        })
+                    ));
+                }
+                sse.push_str(&format!("data: {}\n\n", json!({
+                    "type":"response.completed","sequence_number":calls.len(),"response":response
+                })));
+                ("text/event-stream", sse)
+            } else {
+                ("application/json", response.to_string())
+            };
+            respond(&mut socket, "200 OK", kind, &body).await;
+        };
+        let receive = async {
+            if streaming {
+                let mut response = CompletionModel::stream(&model, request).await.unwrap();
+                let mut calls = Vec::new();
+                while let Some(event) = response.next().await {
+                    if let StreamedAssistantContent::ToolCall { tool_call, .. } = event.unwrap() {
+                        calls.push(tool_call);
+                    }
+                }
+                calls
+            } else {
+                model
+                    .completion(request)
+                    .await
+                    .unwrap()
+                    .choice
+                    .into_iter()
+                    .filter_map(|content| match content {
+                        AssistantContent::ToolCall(tool_call) => Some(tool_call),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        };
+        let (_, calls) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, receive)
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        for (call, tool) in calls.into_iter().zip([&read as &dyn ToolDyn, &grep]) {
+            assert_eq!(call.function.name, tool.name());
+            let output = tool
+                .call(call.function.arguments.to_string())
+                .await
+                .unwrap();
+            assert!(output.contains(marker), "{output}");
+        }
+    }
+
+    for args in [
+        json!({"path":"sample.txt","offset":1,"limit":1}),
+        json!({"path":"sample.txt","character_offset":1,"character_limit":marker.len()}),
+    ] {
+        let output = ToolDyn::call(&read, args.to_string()).await.unwrap();
+        assert!(output.contains(marker), "{output}");
+        assert!(!output.contains("second line"), "{output}");
+    }
+    let mixed = json!({"path":"sample.txt","offset":1,"character_offset":1});
+    let error = ToolDyn::call(&read, mixed.to_string()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot combine with line offset/limit")
+    );
+}
