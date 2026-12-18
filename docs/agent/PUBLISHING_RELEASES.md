@@ -301,17 +301,18 @@ A release is built and published only from a commit CI has passed:
   per-change coverage of Linux-only code, which cannot be built on a Mac.
   The macOS gates are reproducible locally on a Mac. To run the full matrix without a tag, start
   the CI workflow manually (Actions > CI > Run workflow, scope `full`, or `gh workflow run ci.yml`).
-- The release workflow's first job, `verify-ci`, runs before any build. It fails unless the tagged
-  commit is an ancestor of `origin/main`, then waits (up to 150 minutes, polling every 30 seconds)
-  for the CI run that the same tag push started and requires that run's `ci-success` check run
-  to conclude `success` (`scripts/verify_release_ci.py`). A `ci-success` from a `main` push is not
-  accepted in its place, because that run may have skipped the matrix for a documentation-only
-  diff; tag builds always run the full matrix. Every other release job depends on `verify-ci`.
-- `publish-release` runs in the `release` deployment environment, so the environment's protection
-  rules are the last gate before assets become public.
+- The release workflow's first job, `verify-tag`, checks that the tagged commit is an ancestor of
+  `origin/main` and that the embedded model catalog is current. The read-only candidate jobs and
+  `verify-ci` then run in parallel. The release build jobs provide the exact platform archives that
+  native smoke, VSIX packaging and MSI packaging reuse within the same workflow run.
+- `verify-ci` waits up to 150 minutes for a successful `ci-success` from the CI run started by the
+  same tag push. A branch push can skip parts of the matrix, so only the tag run qualifies.
+- `publish-release` requires both that CI result and the complete candidate set. It verifies the
+  archive, VSIX and MSI manifests before attestation and runs in the protected `release` deployment
+  environment.
 
-If `verify-ci` fails because CI failed, fix the cause (or re-run the flaky CI jobs on the tag's CI
-run), wait for `ci-success` to pass, and then use **Re-run failed jobs** on the tag's release run.
+If CI flakes, rerun the failing jobs on the tag's CI run, wait for `ci-success`, and rerun
+`verify-ci` on the release run. Successful candidate jobs can be reused.
 
 ### Repository settings (live)
 
@@ -371,7 +372,7 @@ and explicit authorization; keep the owner release bypass and the existing all-b
    demonstrate rejection, and no tag deployment was created solely for this check. A required
    reviewer can be added later if each publication needs a separate human approval.
 
-The release workflow accepts only pushed `v*` tags. After `verify-ci`, its `package-metadata` job rejects a non-tag ref,
+The release workflow accepts only pushed `v*` tags. After `verify-tag`, its `package-metadata` job rejects a non-tag ref,
 a malformed tag, or a tag whose version differs from the root Cargo package version before any
 release binary is built. The same job reads the version once from `Cargo.toml` (and requires
 `editors/vscode/package.json` to agree) and exports it as a job output; every VSIX and SBOM file
@@ -396,10 +397,18 @@ bounds. Timeout and interruption still retire the owned make process group and n
 
 Manual branch dispatch is intentionally disabled, so a branch name can
 never become a public release identity. Tags containing a prerelease suffix (for example,
-`v2.0.0-rc.1`) remain GitHub prereleases.
+`v2.0.0-rc.1`) publish as GitHub prereleases. Use the complete version in Cargo, the VS Code
+manifest and the changelog heading, for example `## [2.0.0-rc.1]`. Set the Cargo version, run
+`just pre-release`, commit the version changes and add the tag with `just add-tag`. Tag a new
+`-rc.N` in weeks with changes ready for preview. To promote a candidate, remove the suffix in
+Cargo and repeat the same process with a matching stable changelog entry. Run `just post-release`
+after the stable tag publishes, since distribution recipes use stable versions. Users can follow
+preview builds with `mini-agent update --prerelease`.
 
-If a tagged run needs recovery, use **Re-run jobs** on that tag's existing Actions run. Do not
-start the release workflow from a branch. Publication still happens only after every expected full
+For a failed platform job, select that job in the tag's existing Actions run and choose **Re-run
+job**, or run `gh run rerun RELEASE_RUN_ID --job JOB_ID`. GitHub reruns dependent jobs and preserves
+successful jobs outside that dependency chain. Candidate uploads retain artifacts for up to 30
+days and replace a same-named artifact when the producing job reruns. Publication still happens only after every expected full
 and lite archive, the tag-matched Corresponding Source archive, six platform VSIX candidates, the
 Windows MSI, and all three checksum manifests have been assembled and checked. The MSI job uses
 pinned WiX 6.0.2, performs a quiet per-user install, runs the installed binary, and uninstalls it

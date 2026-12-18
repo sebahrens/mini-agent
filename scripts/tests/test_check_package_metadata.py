@@ -1008,7 +1008,7 @@ steps:
 
 
 class ReleaseCiGateValidationTests(unittest.TestCase):
-    """The release workflow must not build or publish a commit CI has not passed."""
+    """Private candidate work may overlap CI, which gates public release."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1023,7 +1023,7 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
     def test_checked_in_release_workflow_is_gated_on_ci(self) -> None:
         self.assertEqual([], self.errors(self.workflow))
 
-    def test_every_release_job_transitively_depends_on_verify_ci(self) -> None:
+    def test_candidates_and_ci_depend_on_verify_tag(self) -> None:
         def closure(name: str) -> set[str]:
             needs = self.jobs[name].get("needs", [])
             needs = [needs] if isinstance(needs, str) else needs
@@ -1032,13 +1032,15 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
                 found |= closure(need)
             return found
 
-        self.assertEqual("verify-ci", next(iter(self.jobs)))
-        self.assertNotIn("needs", self.jobs["verify-ci"])
+        self.assertEqual("verify-tag", next(iter(self.jobs)))
+        self.assertNotIn("needs", self.jobs["verify-tag"])
         for name in self.jobs:
-            if name == "verify-ci":
+            if name == "verify-tag":
                 continue
             with self.subTest(job=name):
-                self.assertIn("verify-ci", closure(name))
+                self.assertIn("verify-tag", closure(name))
+                if name != "publish-release":
+                    self.assertNotIn("verify-ci", closure(name))
         self.assertIn("verify-ci", self.jobs["publish-release"]["needs"])
 
     def test_publish_release_declares_the_release_environment(self) -> None:
@@ -1052,7 +1054,10 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
         )
         self.assertIsInstance(gate["timeout-minutes"], int)
         steps = "\n".join(str(step.get("run", "")) for step in gate["steps"])
-        self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', steps)
+        tag_steps = "\n".join(
+            str(step.get("run", "")) for step in self.jobs["verify-tag"]["steps"]
+        )
+        self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', tag_steps)
         self.assertIn("python3 scripts/verify_release_ci.py", steps)
 
     def test_missing_verify_ci_job_is_rejected(self) -> None:
@@ -1064,14 +1069,14 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
 
     def test_build_job_without_the_gate_is_rejected(self) -> None:
         workflow = self.workflow.replace(
-            "  package-metadata:\n    needs: verify-ci\n", "  package-metadata:\n", 1
+            "  package-metadata:\n    needs: verify-tag\n", "  package-metadata:\n", 1
         )
         self.assertNotEqual(self.workflow, workflow)
 
         errors = self.errors(workflow)
 
         self.assertTrue(
-            any("job package-metadata must depend on verify-ci" in error for error in errors)
+            any("job package-metadata must depend on verify-tag" in error for error in errors)
         )
 
     def test_publish_release_without_direct_gate_or_environment_is_rejected(self) -> None:
@@ -1099,7 +1104,7 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
         errors = self.errors(workflow)
 
         self.assertTrue(
-            any("checksums must not run after a failed verify-ci" in error for error in errors)
+            any("checksums must not run after a failed release gate" in error for error in errors)
         )
 
     def test_verify_ci_without_ancestry_check_or_extra_permission_is_rejected(self) -> None:
@@ -1111,6 +1116,29 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
 
         self.assertTrue(any("ancestry" in error for error in errors))
         self.assertTrue(any("permissions must be exactly" in error for error in errors))
+
+
+    def test_candidates_do_not_gain_release_permissions(self) -> None:
+        workflow = self.workflow.replace(
+            "  build:\n", "  build:\n    permissions: write-all\n    environment: release\n", 1
+        )
+        self.assertTrue(any("build must stay read-only" in error for error in self.errors(workflow)))
+
+    def test_release_downloads_cannot_read_another_run(self) -> None:
+        workflow = self.workflow.replace(
+            "          path: private-publish/checksums\n",
+            "          path: private-publish/checksums\n          run-id: 123\n",
+            1,
+        )
+        self.assertTrue(any("same-run artifacts" in error for error in self.errors(workflow)))
+
+    def test_release_uploads_support_same_run_retries(self) -> None:
+        for job in self.jobs.values():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    with self.subTest(artifact=step["with"]["name"]):
+                        self.assertEqual(30, step["with"]["retention-days"])
+                        self.assertIs(True, step["with"]["overwrite"])
 
 
 class ReleaseIdentityValidationTests(unittest.TestCase):
@@ -1590,7 +1618,7 @@ class ReleaseDigestValidationTests(unittest.TestCase):
                 subprocess.run(["git", "config", key, value], cwd=root, check=True)
             recipe = root / "packaging/conda/zerostack/meta.yaml"
             recipe.parent.mkdir(parents=True)
-            for tag, digest in (("v1.7.2", "c" * 64), ("v1.8.0", "d" * 64)):
+            for tag, digest in (("v1.7.2", "c" * 64), ("v1.7.3-rc.1", "e" * 64), ("v1.8.0", "d" * 64)):
                 recipe.write_text(f"  sha256: {digest}\n", encoding="utf-8")
                 subprocess.run(["git", "add", "-A"], cwd=root, check=True)
                 subprocess.run(
@@ -1648,6 +1676,31 @@ class VersionLiteralValidationTests(unittest.TestCase):
         self.assertEqual(
             [], CHECK_PACKAGE_METADATA.validate_versions(repository, version)
         )
+
+    def test_prerelease_version_sync_keeps_stable_recipes_and_numeric_msi_version(self) -> None:
+        version = "2.0.0-rc.1"
+        repository = SCRIPT.parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.copy_version_files(root)
+            (root / "Cargo.toml").write_text(
+                f'[package]\nversion = "{version}"\n', encoding="utf-8"
+            )
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / "sync-version.sh"
+            shutil.copy(repository / "scripts" / script.name, script)
+            subprocess.run(["bash", str(script)], check=True, capture_output=True)
+            self.assertEqual([], CHECK_PACKAGE_METADATA.validate_versions(root, version))
+            self.assertIn(
+                "pkgver=2.0.0\n", (root / "packaging/aur/PKGBUILD").read_text()
+            )
+            self.assertIn(
+                "-p:ProductVersion=2.0.0 ", (root / "packaging/windows/README.md").read_text()
+            )
+            self.assertEqual(
+                version, json.loads((root / "editors/vscode/package.json").read_text())["version"]
+            )
 
     def test_every_version_bearing_file_is_checked(self) -> None:
         repository = SCRIPT.parents[1]

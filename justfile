@@ -53,7 +53,7 @@ add-tag:
     set -euo pipefail
     VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
     # Never tag an untested tree. The release workflow independently waits for
-    # CI's ci-success check on the tagged commit before it builds anything.
+    # CI's ci-success check on the tagged commit before it publishes.
     cargo test --locked
     python3 scripts/check-package-metadata.py \
         --require-clean \

@@ -26,6 +26,11 @@ if [[ -z "$VERSION" ]]; then
     exit 1
 fi
 
+if [[ "$VERSION" == *-* ]]; then
+    echo "Error: package recipes track stable releases. Refresh checksums after publishing v${VERSION%%-*}." >&2
+    exit 1
+fi
+
 DOWNLOAD_DIR="$(mktemp -d)"
 trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
 REPO="sebahrens/mini-agent"

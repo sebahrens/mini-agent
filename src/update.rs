@@ -53,6 +53,14 @@ pub(crate) fn normalized_version(value: &str) -> Option<String> {
     Some(format!("{major}.{minor}.{patch}"))
 }
 
+pub(crate) fn release_version(value: &str) -> Option<semver::Version> {
+    let value = value.strip_prefix('v').unwrap_or(value);
+    let version = (value.len() <= 64)
+        .then(|| semver::Version::parse(value).ok())
+        .flatten()?;
+    version.build.is_empty().then_some(version)
+}
+
 pub(crate) fn github_latest_url(repository: &str) -> Option<String> {
     let repository = repository.strip_prefix("https://github.com/")?;
     let repository = repository.strip_suffix(".git").unwrap_or(repository);
@@ -423,6 +431,60 @@ async fn request_latest(
     timeout: Duration,
     policy: LookupPolicy,
 ) -> Result<String, String> {
+    let bytes = request_releases(endpoint, timeout, policy, MAX_RESPONSE_BYTES).await?;
+    let release: GitHubRelease = serde_json::from_slice(&bytes)
+        .map_err(|_| "the release response is not valid release JSON".to_string())?;
+    if release.draft || release.prerelease {
+        return Err("the latest release is a draft or prerelease".into());
+    }
+    normalized_version(&release.tag_name)
+        .ok_or_else(|| format!("the release tag {:?} is not a version", release.tag_name))
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+pub(crate) async fn fetch_prerelease_explicit(
+    latest_endpoint: &str,
+    timeout: Duration,
+) -> Result<semver::Version, String> {
+    let releases = latest_endpoint
+        .strip_suffix("/latest")
+        .ok_or("invalid releases endpoint")?;
+    let bytes = request_releases(
+        &format!("{releases}?per_page=30"),
+        timeout,
+        LookupPolicy::Explicit,
+        4 * 1024 * 1024,
+    )
+    .await?;
+    select_prerelease(&bytes)
+}
+
+fn select_prerelease(bytes: &[u8]) -> Result<semver::Version, String> {
+    let releases: Vec<GitHubRelease> = serde_json::from_slice(bytes)
+        .map_err(|_| "the releases response is not valid release JSON".to_string())?;
+    releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let version = release_version(release.tag_name.strip_prefix('v')?)?;
+            (release.prerelease != version.pre.is_empty()).then_some(version)
+        })
+        .max()
+        .ok_or_else(|| "no eligible release found on the prerelease channel".into())
+}
+
+async fn request_releases(
+    endpoint: &str,
+    timeout: Duration,
+    policy: LookupPolicy,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let client = build_lookup_client(timeout, policy)?;
     let mut response = client
         .get(endpoint)
@@ -435,7 +497,7 @@ async fn request_latest(
     }
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        .is_some_and(|length| length > limit as u64)
     {
         return Err("the release response is too large".into());
     }
@@ -445,24 +507,12 @@ async fn request_latest(
         .await
         .map_err(|error| format!("reading the release response failed: {error}"))?
     {
-        if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err("the release response is too large".into());
         }
         bytes.extend_from_slice(&chunk);
     }
-    #[derive(Deserialize)]
-    struct Release {
-        tag_name: String,
-        draft: bool,
-        prerelease: bool,
-    }
-    let release: Release = serde_json::from_slice(&bytes)
-        .map_err(|_| "the release response is not valid release JSON".to_string())?;
-    if release.draft || release.prerelease {
-        return Err("the latest release is a draft or prerelease".into());
-    }
-    normalized_version(&release.tag_name)
-        .ok_or_else(|| format!("the release tag {:?} is not a version", release.tag_name))
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -476,6 +526,33 @@ mod tests {
 
     // mini-agent-z7jcp: a managed install gets its channel instruction in
     // headless runs, never `mini-agent update`.
+    #[test]
+    fn prerelease_channel_selects_highest_eligible_version() {
+        let releases = br#"[
+            {"tag_name":"v9.0.0","draft":true,"prerelease":false},
+            {"tag_name":"v8.0.0","draft":false,"prerelease":true},
+            {"tag_name":"v7.0.0-rc.1","draft":false,"prerelease":false},
+            {"tag_name":"v6.0.0-rc.1+other","draft":false,"prerelease":true},
+            {"tag_name":"v1.3.0-rc.2","draft":false,"prerelease":true},
+            {"tag_name":"v1.2.0","draft":false,"prerelease":false},
+            {"tag_name":"v1.3.0-rc.10","draft":false,"prerelease":true}
+        ]"#;
+        assert_eq!(
+            select_prerelease(releases).unwrap().to_string(),
+            "1.3.0-rc.10"
+        );
+
+        let stable = br#"[
+            {"tag_name":"v1.3.0","draft":false,"prerelease":false},
+            {"tag_name":"v1.3.0-rc.10","draft":false,"prerelease":true}
+        ]"#;
+        assert_eq!(select_prerelease(stable).unwrap().to_string(), "1.3.0");
+        assert!(select_prerelease(b"[]").is_err());
+        for invalid in ["v1.2.3-../rc", "1.2.3-rc.01", "1.2.3+build", "1.2.3;cmd"] {
+            assert!(release_version(invalid).is_none(), "{invalid}");
+        }
+    }
+
     #[test]
     fn headless_notice_uses_the_install_channel_instruction() {
         let dir =

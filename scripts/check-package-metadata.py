@@ -536,7 +536,7 @@ def validate_workflow(text: str, binary: str) -> list[str]:
     release_notes_fragments = (
         "actions/checkout@",
         "scripts/extract-changelog.py",
-        '--version "$version"',
+        '--version "$RELEASE_VERSION"',
         "--output release-notes.md",
         "--notes-file release-notes.md",
     )
@@ -555,9 +555,12 @@ def validate_workflow(text: str, binary: str) -> list[str]:
         "python3 scripts/release_artifacts.py validate-set \\",
         "python3 scripts/release_artifacts.py verify \\",
         "--manifest private-publish/checksums/SHA256SUMS",
+        "--manifest private-publish/vscode/VSIX_SHA256SUMS",
+        "--manifest private-publish/windows/MSI_SHA256SUMS",
         'mapfile -t assets < <(find private-publish -type f | sort)',
         'gh release create "$tag"',
         "release_flags=(--draft --verify-tag)",
+        "release_flags+=(--prerelease --latest=false)",
         "--json assets",
         "--jq '.assets[].name' | sort",
         'gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false',
@@ -572,6 +575,8 @@ def validate_workflow(text: str, binary: str) -> list[str]:
     missing_publication_gate = [
         fragment for fragment in publication_fragments if fragment not in publish_release_job
     ]
+    if publish_release_job.count("python3 scripts/release_artifacts.py verify ") != 3:
+        missing_publication_gate.append("one checksum verification for each archive, VSIX and MSI set")
     if missing_publication_gate:
         errors.append(
             ".github/workflows/release.yml must validate the complete candidate set "
@@ -616,13 +621,17 @@ def validate_workflow(text: str, binary: str) -> list[str]:
     return errors
 
 
+RELEASE_TAG_GATE_JOB = "verify-tag"
+RELEASE_TAG_GATE_FRAGMENTS = (
+    "fetch-depth: 0",
+    "+refs/heads/main:refs/remotes/origin/main",
+    'merge-base --is-ancestor "$GITHUB_SHA" origin/main',
+    "python3 scripts/check_catalog_age.py --max-days 45",
+)
 RELEASE_CI_GATE_JOB = "verify-ci"
 RELEASE_CI_GATE_FRAGMENTS = (
     "python3 scripts/verify_release_ci.py",
     "GH_TOKEN: ${{ github.token }}",
-    "fetch-depth: 0",
-    "+refs/heads/main:refs/remotes/origin/main",
-    'merge-base --is-ancestor "$GITHUB_SHA" origin/main',
 )
 RELEASE_CI_GATE_PERMISSIONS = {"actions": "read", "checks": "read", "contents": "read"}
 RELEASE_PUBLISH_ENVIRONMENT = "release"
@@ -638,14 +647,7 @@ def _job_needs(job: Any) -> list[str]:
 
 
 def validate_release_ci_gate(text: str) -> list[str]:
-    """Require CI verification before every release job and a gated publisher.
-
-    `verify-ci` must be the first, dependency-free job; it proves the tagged
-    commit is on main and that the tag's own CI run reported a successful
-    `ci-success`. Every other job must depend on it, directly or transitively,
-    and none may bypass a failed gate with `always()`. The publishing job must
-    need it directly and run in the protected `release` environment.
-    """
+    """Limit private candidates to main commits and require CI before publication."""
 
     try:
         document = parse_yaml_document(text)
@@ -655,57 +657,78 @@ def validate_release_ci_gate(text: str) -> list[str]:
     if not isinstance(jobs, dict):
         return [".github/workflows/release.yml must define jobs"]
 
+    errors: list[str] = []
+    if document.get("permissions") != {"contents": "read"}:
+        errors.append("release workflow must grant only contents: read by default")
+    tag_gate = jobs.get(RELEASE_TAG_GATE_JOB)
+    if not isinstance(tag_gate, dict):
+        return errors + ["release workflow must define a verify-tag ancestry job"]
+    if next(iter(jobs)) != RELEASE_TAG_GATE_JOB or _job_needs(tag_gate) or "if" in tag_gate:
+        errors.append("release workflow verify-tag must be the first, unconditional job")
+    missing = [
+        fragment
+        for fragment in RELEASE_TAG_GATE_FRAGMENTS
+        if fragment not in _workflow_job(text, RELEASE_TAG_GATE_JOB)
+    ]
+    if missing:
+        errors.append(f"release workflow verify-tag must check ancestry and catalog; missing={missing}")
+
     gate = jobs.get(RELEASE_CI_GATE_JOB)
     if not isinstance(gate, dict):
-        return [
-            ".github/workflows/release.yml must start with a verify-ci job that "
-            "requires a successful ci-success check for the tagged commit"
-        ]
-    errors: list[str] = []
-    if next(iter(jobs)) != RELEASE_CI_GATE_JOB:
-        errors.append(".github/workflows/release.yml verify-ci must be the first job")
-    if _job_needs(gate) or "if" in gate:
-        errors.append(
-            ".github/workflows/release.yml verify-ci must run unconditionally "
-            "with no dependencies"
-        )
+        return errors + ["release workflow must define a verify-ci job for the tag's CI run"]
+    if _job_needs(gate) != [RELEASE_TAG_GATE_JOB] or "if" in gate:
+        errors.append("release workflow verify-ci must depend only on verify-tag")
     if gate.get("permissions") != RELEASE_CI_GATE_PERMISSIONS:
         errors.append(
-            ".github/workflows/release.yml verify-ci permissions must be exactly "
+            "release workflow verify-ci permissions must be exactly "
             f"{RELEASE_CI_GATE_PERMISSIONS}"
         )
     if type(gate.get("timeout-minutes")) is not int:
-        errors.append(".github/workflows/release.yml verify-ci must bound its wait")
-    gate_text = _workflow_job(text, RELEASE_CI_GATE_JOB)
+        errors.append("release workflow verify-ci must bound its wait")
     missing = [
-        fragment for fragment in RELEASE_CI_GATE_FRAGMENTS if fragment not in gate_text
+        fragment
+        for fragment in RELEASE_CI_GATE_FRAGMENTS
+        if fragment not in _workflow_job(text, RELEASE_CI_GATE_JOB)
     ]
     if missing:
-        errors.append(
-            ".github/workflows/release.yml verify-ci must check CI and main "
-            f"ancestry; missing={missing}"
-        )
+        errors.append(f"release workflow verify-ci must check the tag's CI; missing={missing}")
 
     def reaches_gate(name: str, seen: frozenset[str]) -> bool:
         if name in seen:
             return False
         needs = _job_needs(jobs.get(name))
-        return RELEASE_CI_GATE_JOB in needs or any(
+        return RELEASE_TAG_GATE_JOB in needs or any(
             reaches_gate(need, seen | {name}) for need in needs
         )
 
     for name, job in jobs.items():
-        if name == RELEASE_CI_GATE_JOB:
+        if name != "publish-release" and (
+            not isinstance(job, dict)
+            or {"environment", "secrets", "uses"}.intersection(job)
+            or ("permissions" in job and name != RELEASE_CI_GATE_JOB)
+        ):
+            errors.append(f"release workflow job {name} must stay read-only and private")
+        steps = job.get("steps", []) if isinstance(job, dict) else []
+        for step in steps:
+            action = str(step.get("uses", ""))
+            inputs = step.get("with", {})
+            if action.startswith("actions/download-artifact@") and {
+                "run-id", "repository", "github-token"
+            }.intersection(inputs):
+                errors.append(f"release workflow job {name} must download same-run artifacts")
+            if action.startswith("actions/checkout@") and {"ref", "repository"}.intersection(inputs):
+                errors.append(f"release workflow job {name} must check out the tagged commit")
+        if name == RELEASE_TAG_GATE_JOB:
             continue
         if not reaches_gate(name, frozenset()):
             errors.append(
-                f".github/workflows/release.yml job {name} must depend on verify-ci"
+                f".github/workflows/release.yml job {name} must depend on verify-tag"
             )
         condition = job.get("if") if isinstance(job, dict) else None
         if condition is not None and re.search(r"\b(always|failure|cancelled)\(", str(condition)):
             errors.append(
                 f".github/workflows/release.yml job {name} must not run after a "
-                "failed verify-ci"
+                "failed release gate"
             )
 
     publish = jobs.get("publish-release")
@@ -789,7 +812,7 @@ def validate_release_archive_gates(text: str) -> list[str]:
     )
     errors: list[str] = []
     for match, (gate_name, expected) in zip(matches, gates, strict=True):
-        entries = [line.strip() for line in match.group("body").splitlines()]
+        entries = [line.strip().removeprefix('"').removesuffix('"') for line in match.group("body").splitlines()]
         observed = set(entries)
         duplicates = sorted(entry for entry in observed if entries.count(entry) > 1)
         if duplicates:
@@ -1766,7 +1789,7 @@ def previous_release_digests(root: Path, version: str) -> tuple[str | None, set[
     candidates = [
         (parsed, tag)
         for tag in result.stdout.split()
-        if (parsed := _parse_release_version(tag)) is not None
+        if "-" not in tag and (parsed := _parse_release_version(tag)) is not None
         and (current is None or parsed < current)
     ]
     if not candidates:
@@ -1829,12 +1852,13 @@ def validate_versions(root: Path, version: str) -> list[str]:
     """Check that every version literal outside Cargo.toml matches the Cargo version."""
     errors: list[str] = []
 
+    recipe_version = version.split("-", 1)[0]
     checks: list[tuple[str, str]] = [
-        ("packaging/aur/PKGBUILD", rf"^pkgver={re.escape(version)}$"),
-        ("packaging/aur/.SRCINFO", rf"^\s*pkgver = {re.escape(version)}$"),
-        ("packaging/conda/zerostack/meta.yaml", rf"^\s+version: {re.escape(version)}$"),
-        ("packaging/conda/zerostack-bin/meta.yaml", rf"^\s+version: {re.escape(version)}$"),
-        ("packaging/homebrew/zerostack.rb", rf'^\s+version "{re.escape(version)}"$'),
+        ("packaging/aur/PKGBUILD", rf"^pkgver={re.escape(recipe_version)}$"),
+        ("packaging/aur/.SRCINFO", rf"^\s*pkgver = {re.escape(recipe_version)}$"),
+        ("packaging/conda/zerostack/meta.yaml", rf"^\s+version: {re.escape(recipe_version)}$"),
+        ("packaging/conda/zerostack-bin/meta.yaml", rf"^\s+version: {re.escape(recipe_version)}$"),
+        ("packaging/homebrew/zerostack.rb", rf'^\s+version "{re.escape(recipe_version)}"$'),
         (
             "editors/vscode/SOURCE.md",
             rf"^The complete corresponding source for version {re.escape(version)} is the `v{re.escape(version)}` tree at$",
@@ -1849,7 +1873,7 @@ def validate_versions(root: Path, version: str) -> list[str]:
         ),
         (
             "packaging/windows/README.md",
-            rf"^  -p:ProductVersion={re.escape(version)} `$",
+            rf"^  -p:ProductVersion={re.escape(recipe_version)} `$",
         ),
         (
             "packaging/windows/README.md",
@@ -1955,7 +1979,7 @@ def validate(
         errors.extend(validate_versions(root, version))
         errors.extend(
             validate_release_digests(
-                root, version, require_release_digests=require_release_digests
+                root, version.split("-", 1)[0], require_release_digests=require_release_digests
             )
         )
 

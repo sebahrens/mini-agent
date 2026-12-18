@@ -22,39 +22,40 @@ fi
 
 echo "Syncing version ${VERSION} across packaging files..."
 
+RECIPE_VERSION="${VERSION%%-*}"
 VERSION_CHANGED=false
-if [[ "$PACKAGING_VERSION" != "$VERSION" ]]; then
+if [[ "$PACKAGING_VERSION" != "$RECIPE_VERSION" ]]; then
     VERSION_CHANGED=true
 fi
 
 # PKGBUILD
-sed_in_place "s/^pkgver=.*/pkgver=${VERSION}/" "${ROOT_DIR}/packaging/aur/PKGBUILD"
+sed_in_place "s/^pkgver=.*/pkgver=${RECIPE_VERSION}/" "${ROOT_DIR}/packaging/aur/PKGBUILD"
 
 # Checked-in AUR metadata (regenerated with makepkg after release checksums land)
 SRCINFO="${ROOT_DIR}/packaging/aur/.SRCINFO"
-sed_in_place "s/^[[:space:]]*pkgver = .*/	pkgver = ${VERSION}/" "$SRCINFO"
-sed_in_place "s|/download/v[^/]*/|/download/v${VERSION}/|g" "$SRCINFO"
-sed_in_place "s|/mini-agent/v[^/]*/LICENSE|/mini-agent/v${VERSION}/LICENSE|g" "$SRCINFO"
-sed_in_place "s/zerostack-bin-[0-9][^-]*-/zerostack-bin-${VERSION}-/g" "$SRCINFO"
+sed_in_place "s/^[[:space:]]*pkgver = .*/	pkgver = ${RECIPE_VERSION}/" "$SRCINFO"
+sed_in_place "s|/download/v[^/]*/|/download/v${RECIPE_VERSION}/|g" "$SRCINFO"
+sed_in_place "s|/mini-agent/v[^/]*/LICENSE|/mini-agent/v${RECIPE_VERSION}/LICENSE|g" "$SRCINFO"
+sed_in_place "s/zerostack-bin-[0-9][^-]*-/zerostack-bin-${RECIPE_VERSION}-/g" "$SRCINFO"
 
 # conda meta.yaml files (plain YAML format: "version: X.Y.Z")
 for meta in "${ROOT_DIR}/packaging/conda/"*/meta.yaml; do
-    sed_in_place "s/^  version: .*/  version: ${VERSION}/" "$meta"
+    sed_in_place "s/^  version: .*/  version: ${RECIPE_VERSION}/" "$meta"
 done
 
 # conda source URLs
-sed_in_place "s|/download/v[^/]*/mini-agent-v[^/]*-source.tar.gz|/download/v${VERSION}/mini-agent-v${VERSION}-source.tar.gz|" \
+sed_in_place "s|/download/v[^/]*/mini-agent-v[^/]*-source.tar.gz|/download/v${RECIPE_VERSION}/mini-agent-v${RECIPE_VERSION}-source.tar.gz|" \
     "${ROOT_DIR}/packaging/conda/zerostack/meta.yaml"
-sed_in_place "s|/download/v[0-9][^/]*/|/download/v${VERSION}/|g" \
+sed_in_place "s|/download/v[0-9][^/]*/|/download/v${RECIPE_VERSION}/|g" \
     "${ROOT_DIR}/packaging/conda/zerostack-bin/meta.yaml"
-sed_in_place "s|/mini-agent/v[0-9][^/]*/LICENSE|/mini-agent/v${VERSION}/LICENSE|g" \
+sed_in_place "s|/mini-agent/v[0-9][^/]*/LICENSE|/mini-agent/v${RECIPE_VERSION}/LICENSE|g" \
     "${ROOT_DIR}/packaging/conda/zerostack-bin/meta.yaml"
 
 # Homebrew formula
 HB_FORMULA="${ROOT_DIR}/packaging/homebrew/zerostack.rb"
 if [ -f "$HB_FORMULA" ]; then
-    sed_in_place "s/^  version \".*\"/  version \"${VERSION}\"/" "$HB_FORMULA"
-    sed_in_place "s|/download/v[^/]*/|/download/v${VERSION}/|g" "$HB_FORMULA"
+    sed_in_place "s/^  version \".*\"/  version \"${RECIPE_VERSION}\"/" "$HB_FORMULA"
+    sed_in_place "s|/download/v[^/]*/|/download/v${RECIPE_VERSION}/|g" "$HB_FORMULA"
 fi
 
 # VS Code extension manifest and lockfile (top-level package version only;
@@ -81,7 +82,7 @@ fi
 # Windows MSI build example
 WINDOWS_README="${ROOT_DIR}/packaging/windows/README.md"
 if [ -f "$WINDOWS_README" ]; then
-    sed_in_place "s/-p:ProductVersion=[0-9][0-9A-Za-z.+-]*/-p:ProductVersion=${VERSION}/" "$WINDOWS_README"
+    sed_in_place "s/-p:ProductVersion=[0-9][0-9A-Za-z.+-]*/-p:ProductVersion=${RECIPE_VERSION}/" "$WINDOWS_README"
     sed_in_place "s/mini-agent-[0-9][0-9A-Za-z.+-]*-win32-x64\.vsix/mini-agent-${VERSION}-win32-x64.vsix/g" "$WINDOWS_README"
 fi
 
@@ -123,10 +124,12 @@ if [[ "$VERSION_CHANGED" == true ]]; then
         sed_in_place "s/[0-9a-f]\{64\}/${PLACEHOLDER_SHA256}/g" "$recipe"
         sed_in_place "s/__LICENSE_SHA256__/${LICENSE_SHA256}/g" "$recipe"
     done
-    echo "Release digests reset to the pending placeholder; run 'just post-release' after publishing v${VERSION}."
+    echo "Release digests reset to the pending placeholder; run 'just post-release' after publishing v${RECIPE_VERSION}."
 fi
 
 echo ""
 echo "Next steps:"
 echo "  just add-tag          # push tag, trigger GitHub release"
-echo "  just post-release     # download artifacts, update all checksums, regen .SRCINFO"
+if [[ "$VERSION" == "$RECIPE_VERSION" ]]; then
+    echo "  just post-release     # download artifacts, update all checksums, regen .SRCINFO"
+fi

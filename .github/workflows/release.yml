@@ -18,18 +18,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Nothing is built or published unless CI passed for the exact tagged commit
-  # and that commit is already on main. The tag push starts CI and this
-  # workflow in parallel, so this job waits (bounded) for the tag's own CI run
-  # to report the `ci-success` aggregate; every later job needs it.
-  verify-ci:
-    name: Verify CI passed for the tagged commit
+  # Keep candidate generation read-only and require main ancestry before it
+  # starts. CI verification runs in parallel and gates the privileged publisher.
+  verify-tag:
+    name: Verify release tag and model catalog
     runs-on: ubuntu-latest
-    timeout-minutes: 160
-    permissions:
-      actions: read
-      checks: read
-      contents: read
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,19 +40,35 @@ jobs:
       - name: Require a recent model catalog snapshot
         run: python3 scripts/check_catalog_age.py --max-days 45
 
+  verify-ci:
+    name: Verify CI passed for the tagged commit
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 160
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Wait for a successful ci-success check on the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/verify_release_ci.py --timeout-seconds 9000 --interval-seconds 30
 
   package-metadata:
-    needs: verify-ci
+    needs: verify-tag
     runs-on: ubuntu-latest
     outputs:
       # The single source of the VSIX and SBOM version for every later job.
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -91,7 +101,7 @@ jobs:
 
   build:
     name: ${{ matrix.target }}
-    needs: [verify-ci, package-metadata]
+    needs: [verify-tag, package-metadata]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -108,6 +118,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -169,11 +181,12 @@ jobs:
             ${{ env.CANONICAL_BINARY }}-${{ matrix.target }}.tar.gz
             ${{ env.CANONICAL_BINARY }}-lite-${{ matrix.target }}.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   build-static:
     name: ${{ matrix.target }}-static
-    needs: [verify-ci, package-metadata]
+    needs: [verify-tag, package-metadata]
     strategy:
       fail-fast: false
       matrix:
@@ -185,6 +198,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -213,9 +228,11 @@ jobs:
           python3 scripts/build-git-runtime-musl.py \
             --target '${{ matrix.target }}' --output "$bundle" \
             --native-sources-output "$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
-          echo "MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative" >> "$GITHUB_ENV"
-          echo "MINI_AGENT_GIT_NATIVE_SOURCE_ROOT=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}" >> "$GITHUB_ENV"
-          echo "MINI_AGENT_GIT_NATIVE_RECORD=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}/native-components.json" >> "$GITHUB_ENV"
+          {
+            echo "MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative"
+            echo "MINI_AGENT_GIT_NATIVE_SOURCE_ROOT=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
+            echo "MINI_AGENT_GIT_NATIVE_RECORD=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}/native-components.json"
+          } >> "$GITHUB_ENV"
 
       - name: Generate third-party license inventories
         run: |
@@ -286,7 +303,8 @@ jobs:
             ${{ env.CANONICAL_BINARY }}-${{ matrix.target }}.tar.gz
             ${{ env.CANONICAL_BINARY }}-lite-${{ matrix.target }}.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
       - name: Upload verified native Git sources
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -294,11 +312,12 @@ jobs:
           name: native-git-sources-${{ matrix.target }}
           path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   build-windows:
     name: ${{ matrix.target }}
-    needs: [verify-ci, package-metadata]
+    needs: [verify-tag, package-metadata]
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -314,6 +333,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare guarded Git runtime
         uses: ./.github/actions/prepare-git-runtime
@@ -378,7 +399,8 @@ jobs:
             ${{ env.CANONICAL_BINARY }}-${{ matrix.target }}.tar.gz
             ${{ env.CANONICAL_BINARY }}-lite-${{ matrix.target }}.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
       - name: Upload verified native Git sources
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -386,14 +408,17 @@ jobs:
           name: native-git-sources-${{ matrix.target }}
           path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   corresponding-source:
     name: Corresponding Source
-    needs: [verify-ci, package-metadata, build-static, build-windows]
+    needs: [verify-tag, package-metadata, build-static, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -435,7 +460,8 @@ jobs:
           name: corresponding-source
           path: ${{ env.CANONICAL_BINARY }}-${{ github.ref_name }}-source.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   archive-smoke:
     name: Smoke ${{ matrix.target }} archives
@@ -482,6 +508,8 @@ jobs:
             js_expectation: "yes"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare Linux worker containment
         if: runner.os == 'Linux'
@@ -536,6 +564,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download all archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -568,7 +598,7 @@ jobs:
             mini-agent-lite-aarch64-unknown-linux-musl.tar.gz
             mini-agent-lite-x86_64-pc-windows-msvc.tar.gz
             mini-agent-lite-aarch64-pc-windows-msvc.tar.gz
-            mini-agent-${GITHUB_REF_NAME}-source.tar.gz
+            "mini-agent-${GITHUB_REF_NAME}-source.tar.gz"
           )
           printf '%s\n' "${expected[@]}" > expected-archives.txt
           python3 scripts/release_artifacts.py validate-set \
@@ -588,7 +618,8 @@ jobs:
           name: checksums
           path: SHA256SUMS
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   vscode-vsix:
     name: VSIX ${{ matrix.vscode-target }}
@@ -623,6 +654,8 @@ jobs:
             vscode-target: win32-arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up pinned Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -696,7 +729,8 @@ jobs:
             editors/vscode/dist/mini-agent-${{ env.RELEASE_VERSION }}-${{ matrix.vscode-target }}.vsix
             editors/vscode/dist/mini-agent-${{ env.RELEASE_VERSION }}-${{ matrix.vscode-target }}.cdx.json
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   vscode-candidates:
     name: Assemble VSIX candidates
@@ -718,7 +752,7 @@ jobs:
             test -f "mini-agent-$RELEASE_VERSION-$target.cdx.json"
           done
           test "$(find . -maxdepth 1 -name '*.vsix' | wc -l)" -eq 6
-          sha256sum *.vsix *.cdx.json | sort > VSIX_SHA256SUMS
+          sha256sum -- *.vsix *.cdx.json | LC_ALL=C sort -k2 > VSIX_SHA256SUMS
 
       - name: Upload side-loadable candidate set
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -729,7 +763,8 @@ jobs:
             *.cdx.json
             VSIX_SHA256SUMS
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   windows-msi:
     name: Windows MSI ${{ matrix.msi-arch }}
@@ -750,6 +785,8 @@ jobs:
       RUST_TARGET: ${{ matrix.rust-target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download Windows binary archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -842,7 +879,8 @@ jobs:
           name: windows-msi-${{ matrix.msi-arch }}
           path: msi-output/mini-agent-windows-${{ matrix.msi-arch }}.msi
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   windows-installer:
     name: Assemble Windows installers
@@ -862,7 +900,7 @@ jobs:
           test "$(find . -maxdepth 1 -name '*.msi' | wc -l)" -eq 2
           test -f mini-agent-windows-x64.msi
           test -f mini-agent-windows-arm64.msi
-          sha256sum mini-agent-windows-x64.msi mini-agent-windows-arm64.msi > MSI_SHA256SUMS
+          sha256sum mini-agent-windows-arm64.msi mini-agent-windows-x64.msi > MSI_SHA256SUMS
 
       - name: Upload Windows installers
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -873,7 +911,8 @@ jobs:
             msi-set/mini-agent-windows-arm64.msi
             msi-set/MSI_SHA256SUMS
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 30
 
   publish-release:
     name: Publish GitHub release
@@ -941,24 +980,24 @@ jobs:
             mini-agent-lite-aarch64-unknown-linux-musl.tar.gz
             mini-agent-lite-x86_64-pc-windows-msvc.tar.gz
             mini-agent-lite-aarch64-pc-windows-msvc.tar.gz
-            mini-agent-${GITHUB_REF_NAME}-source.tar.gz
+            "mini-agent-${GITHUB_REF_NAME}-source.tar.gz"
             SHA256SUMS
             VSIX_SHA256SUMS
             MSI_SHA256SUMS
             mini-agent-windows-x64.msi
             mini-agent-windows-arm64.msi
-            mini-agent-${RELEASE_VERSION}-linux-x64.vsix
-            mini-agent-${RELEASE_VERSION}-linux-arm64.vsix
-            mini-agent-${RELEASE_VERSION}-darwin-x64.vsix
-            mini-agent-${RELEASE_VERSION}-darwin-arm64.vsix
-            mini-agent-${RELEASE_VERSION}-win32-x64.vsix
-            mini-agent-${RELEASE_VERSION}-win32-arm64.vsix
-            mini-agent-${RELEASE_VERSION}-linux-x64.cdx.json
-            mini-agent-${RELEASE_VERSION}-linux-arm64.cdx.json
-            mini-agent-${RELEASE_VERSION}-darwin-x64.cdx.json
-            mini-agent-${RELEASE_VERSION}-darwin-arm64.cdx.json
-            mini-agent-${RELEASE_VERSION}-win32-x64.cdx.json
-            mini-agent-${RELEASE_VERSION}-win32-arm64.cdx.json
+            "mini-agent-${RELEASE_VERSION}-linux-x64.vsix"
+            "mini-agent-${RELEASE_VERSION}-linux-arm64.vsix"
+            "mini-agent-${RELEASE_VERSION}-darwin-x64.vsix"
+            "mini-agent-${RELEASE_VERSION}-darwin-arm64.vsix"
+            "mini-agent-${RELEASE_VERSION}-win32-x64.vsix"
+            "mini-agent-${RELEASE_VERSION}-win32-arm64.vsix"
+            "mini-agent-${RELEASE_VERSION}-linux-x64.cdx.json"
+            "mini-agent-${RELEASE_VERSION}-linux-arm64.cdx.json"
+            "mini-agent-${RELEASE_VERSION}-darwin-x64.cdx.json"
+            "mini-agent-${RELEASE_VERSION}-darwin-arm64.cdx.json"
+            "mini-agent-${RELEASE_VERSION}-win32-x64.cdx.json"
+            "mini-agent-${RELEASE_VERSION}-win32-arm64.cdx.json"
           )
           printf '%s\n' "${expected[@]}" > expected-release.txt
           python3 scripts/release_artifacts.py validate-set \
@@ -982,13 +1021,24 @@ jobs:
             mini-agent-lite-aarch64-unknown-linux-musl.tar.gz
             mini-agent-lite-x86_64-pc-windows-msvc.tar.gz
             mini-agent-lite-aarch64-pc-windows-msvc.tar.gz
-            mini-agent-${GITHUB_REF_NAME}-source.tar.gz
+            "mini-agent-${GITHUB_REF_NAME}-source.tar.gz"
           )
           printf '%s\n' "${expected_archives[@]}" > expected-archives.txt
           python3 scripts/release_artifacts.py verify \
             --root private-publish/archive-set \
             --expected-file expected-archives.txt \
             --manifest private-publish/checksums/SHA256SUMS
+
+          printf '%s\n' "${expected[@]}" | grep -E '\.(vsix|cdx\.json)$' > expected-vscode.txt
+          printf '%s\n' "${expected[@]}" | grep -E '\.msi$' > expected-msi.txt
+          python3 scripts/release_artifacts.py verify \
+            --root private-publish/vscode \
+            --expected-file expected-vscode.txt \
+            --manifest private-publish/vscode/VSIX_SHA256SUMS
+          python3 scripts/release_artifacts.py verify \
+            --root private-publish/windows \
+            --expected-file expected-msi.txt \
+            --manifest private-publish/windows/MSI_SHA256SUMS
 
       - name: Attest complete release candidate
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -1002,12 +1052,10 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           release_flags=(--draft --verify-tag)
           if [[ "$tag" == *-* ]]; then
-            release_flags+=(--prerelease)
+            release_flags+=(--prerelease --latest=false)
           fi
-          version="${tag#v}"
-          version="${version%%-*}"
           python3 scripts/extract-changelog.py \
-            --version "$version" \
+            --version "$RELEASE_VERSION" \
             --output release-notes.md
           existing="$(gh release view "$tag" \
             --repo "$GITHUB_REPOSITORY" \

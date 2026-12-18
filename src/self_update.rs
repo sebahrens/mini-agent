@@ -1,4 +1,4 @@
-//! `mini-agent update [--check] [--release X.Y.Z]`: replace this binary with a
+//! `mini-agent update [--check] [--release VERSION | --prerelease]`: replace this binary with a
 //! release archive whose SHA-256 matches the release's `SHA256SUMS`.
 //!
 //! The verification rules are `install.sh`'s: exactly one manifest line for the
@@ -39,13 +39,14 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) struct UpdateArgs {
     pub check: bool,
     pub release: Option<String>,
+    pub prerelease: bool,
     /// Install without build-provenance verification when `gh` cannot do it.
     pub allow_unattested: bool,
     /// Allow `--release` to pick a version older than the running one.
     pub allow_downgrade: bool,
 }
 
-/// Recognises `mini-agent update` with only `--check`, `--release X.Y.Z`,
+/// Recognises `mini-agent update` with only `--check`, `--release X.Y.Z`, `--prerelease`,
 /// `--allow-unattested` and `--allow-downgrade`
 /// after it. Anything else (including `mini-agent update the docs`) is left to
 /// the normal command line, where it stays an ordinary prompt.
@@ -59,14 +60,15 @@ pub(crate) fn parse_update_args(args: &[OsString]) -> Option<UpdateArgs> {
 
 /// Usage text for `mini-agent update --help` and for option errors.
 pub(crate) const UPDATE_USAGE: &str = "\
-Usage: mini-agent update [--check] [--release X.Y.Z] [--allow-unattested] [--allow-downgrade]
+Usage: mini-agent update [--check] [--release VERSION | --prerelease] [--allow-unattested] [--allow-downgrade]
 
 Replace this mini-agent with the latest (or a given) GitHub release.
 
 Options:
       --check             Report whether an update exists; install nothing
                           (exit 0 up to date, 10 update available, 1 check failed)
-      --release X.Y.Z     Install this version instead of the latest
+      --release VERSION   Install this exact version, including prerelease versions
+      --prerelease        Consider prereleases alongside stable releases
       --allow-unattested  Install when build provenance cannot be verified with `gh`
       --allow-downgrade   Allow --release to pick a version older than the running one
   -h, --help              Print this help";
@@ -95,6 +97,7 @@ pub(crate) fn parse_update_invocation(args: &[OsString]) -> Option<UpdateInvocat
     let mut parsed = UpdateArgs {
         check: false,
         release: None,
+        prerelease: false,
         allow_unattested: false,
         allow_downgrade: false,
     };
@@ -108,6 +111,7 @@ pub(crate) fn parse_update_invocation(args: &[OsString]) -> Option<UpdateInvocat
         match arg {
             "-h" | "--help" if option_shaped => return Some(UpdateInvocation::Help),
             "--check" if !parsed.check => parsed.check = true,
+            "--prerelease" if !parsed.prerelease => parsed.prerelease = true,
             "--allow-unattested" if !parsed.allow_unattested => parsed.allow_unattested = true,
             "--allow-downgrade" if !parsed.allow_downgrade => parsed.allow_downgrade = true,
             "--release" if parsed.release.is_none() => match iter.next().and_then(|v| v.to_str()) {
@@ -118,7 +122,8 @@ pub(crate) fn parse_update_invocation(args: &[OsString]) -> Option<UpdateInvocat
                     );
                 }
             },
-            "--check" | "--allow-unattested" | "--allow-downgrade" | "--release" => {
+            "--check" | "--prerelease" | "--allow-unattested" | "--allow-downgrade"
+            | "--release" => {
                 return invalid(format!("{arg} was given more than once"));
             }
             other if other.starts_with('-') => {
@@ -128,6 +133,11 @@ pub(crate) fn parse_update_invocation(args: &[OsString]) -> Option<UpdateInvocat
                 return invalid(format!("unexpected argument '{other}' for update"));
             }
         }
+    }
+    if parsed.prerelease && parsed.release.is_some() {
+        return Some(UpdateInvocation::Invalid(
+            "--prerelease cannot be combined with --release".into(),
+        ));
     }
     Some(UpdateInvocation::Run(parsed))
 }
@@ -516,18 +526,26 @@ async fn download(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-async fn latest_version() -> Result<String, String> {
+async fn latest_version(prerelease: bool) -> Result<semver::Version, String> {
     let endpoint = crate::update::github_latest_url(env!("CARGO_PKG_REPOSITORY"))
         .ok_or("the repository URL is not a GitHub URL")?;
-    crate::update::fetch_latest_explicit(&endpoint, API_TIMEOUT)
-        .await
-        .map_err(|error| {
-            format!(
-                "could not read the latest release from GitHub: {error}. Behind a proxy, set \
+    let result = if prerelease {
+        crate::update::fetch_prerelease_explicit(&endpoint, API_TIMEOUT).await
+    } else {
+        crate::update::fetch_latest_explicit(&endpoint, API_TIMEOUT)
+            .await
+            .and_then(|version| {
+                crate::update::release_version(&version)
+                    .ok_or_else(|| format!("invalid release version: {version}"))
+            })
+    };
+    result.map_err(|error| {
+        format!(
+            "could not read the latest release from GitHub: {error}. Behind a proxy, set \
                  HTTPS_PROXY (the explicit update honours it; the passive update check stays \
                  direct), or name a version with `mini-agent update --release X.Y.Z`."
-            )
-        })
+        )
+    })
 }
 
 fn running_version() -> &'static str {
@@ -554,18 +572,27 @@ pub(crate) const EXIT_UPDATE_AVAILABLE: i32 = 10;
 static UPDATE_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 async fn run_inner(args: UpdateArgs) -> Result<(), String> {
-    let current = running_version();
+    let current = semver::Version::parse(running_version())
+        .map_err(|error| format!("invalid installed version: {error}"))?;
     let requested = match &args.release {
-        Some(release) => crate::update::normalized_version(release)
+        Some(release) => crate::update::release_version(release)
             .ok_or_else(|| format!("invalid release version: {release}"))?,
-        None => latest_version().await?,
+        None => latest_version(args.prerelease).await?,
     };
-    let newer = crate::update::stable_version(&requested) > crate::update::stable_version(current);
+    let ordering = requested.cmp_precedence(&current);
+    let newer = ordering.is_gt();
     if args.check {
         if newer {
             UPDATE_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let command = if args.prerelease {
+                "mini-agent update --prerelease".to_owned()
+            } else if args.release.is_some() {
+                format!("mini-agent update --release {requested}")
+            } else {
+                "mini-agent update".to_owned()
+            };
             println!(
-                "mini-agent {current} -> {requested} is available. Run `mini-agent update` to install it."
+                "mini-agent {current} -> {requested} is available. Run `{command}` to install it."
             );
         } else if args.release.is_some() && requested != current {
             println!("mini-agent {requested} is older than the installed {current}.");
@@ -578,8 +605,7 @@ async fn run_inner(args: UpdateArgs) -> Result<(), String> {
         println!("mini-agent {current} is already installed.");
         return Ok(());
     }
-    let downgrade = args.release.is_some()
-        && crate::update::stable_version(&requested) < crate::update::stable_version(current);
+    let downgrade = args.release.is_some() && ordering.is_lt();
     if downgrade
         && !args.allow_downgrade
         && !confirm(&format!(
@@ -597,6 +623,7 @@ async fn run_inner(args: UpdateArgs) -> Result<(), String> {
         );
         return Ok(());
     }
+    let requested = requested.to_string();
     let exe = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| format!("cannot locate the running executable: {error}"))?;
@@ -1166,12 +1193,34 @@ mod tests {
     }
 
     #[test]
+    fn prerelease_update_requires_an_explicit_channel_or_version() {
+        let parsed =
+            parse_update_args(&args(&["mini-agent", "update", "--check", "--prerelease"])).unwrap();
+        assert!(parsed.check && parsed.prerelease && parsed.release.is_none());
+        let pinned = ["mini-agent", "update", "--release", "1.3.0-rc.1"];
+        assert_eq!(
+            parse_update_args(&args(&pinned))
+                .unwrap()
+                .release
+                .as_deref(),
+            Some("1.3.0-rc.1")
+        );
+        let mut conflicting = pinned.to_vec();
+        conflicting.push("--prerelease");
+        assert!(matches!(
+            parse_update_invocation(&args(&conflicting)),
+            Some(UpdateInvocation::Invalid(_))
+        ));
+    }
+
+    #[test]
     fn only_the_exact_update_forms_are_a_subcommand() {
         assert_eq!(
             parse_update_args(&args(&["mini-agent", "update"])),
             Some(UpdateArgs {
                 check: false,
                 release: None,
+                prerelease: false,
                 allow_unattested: false,
                 allow_downgrade: false
             })
@@ -1189,6 +1238,7 @@ mod tests {
             Some(UpdateArgs {
                 check: true,
                 release: Some("1.2.3".into()),
+                prerelease: false,
                 allow_unattested: true,
                 allow_downgrade: true
             })

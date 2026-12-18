@@ -344,7 +344,7 @@ class GitRuntimeCiTests(unittest.TestCase):
             self.assertIn('path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}', body)
             self.assertIn('if-no-files-found: error', body)
         source = job_body(self.release, "corresponding-source")
-        self.assertIn('needs: [verify-ci, package-metadata, build-static, build-windows]', source)
+        self.assertIn('needs: [verify-tag, package-metadata, build-static, build-windows]', source)
         self.assertIn('pattern: native-git-sources-*', source)
         self.assertIn('for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-musl aarch64-unknown-linux-musl;', source)
         self.assertIn('test -s "$record"', source)

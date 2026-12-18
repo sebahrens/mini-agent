@@ -3314,6 +3314,7 @@ dependencies = [
  "seccompiler",
  "security-framework",
  "security-framework-sys",
+ "semver",
  "serde",
  "serde_json",
  "serde_path_to_error",
