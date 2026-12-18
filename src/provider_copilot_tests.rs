@@ -499,3 +499,188 @@ pub(crate) async fn text_fixture(
     };
     (client, name, server)
 }
+
+#[tokio::test]
+async fn copilot_responses_strict_read_and_grep_preserve_optional_arguments() {
+    use crate::agent::tools::{grep::GrepTool, read::ReadTool};
+
+    let root = crate::tests::OwnedTestDirectory::new("copilot-optional");
+    let line_marker = "copilot line marker";
+    let char_marker = "copilot character marker";
+    std::fs::write(
+        root.path().join("sample.txt"),
+        format!("{line_marker}\n{char_marker}\n"),
+    )
+    .unwrap();
+
+    for style in [ApiStyle::Responses, ApiStyle::Completions] {
+        let (listener, base) = bind().await;
+        let client = crate::provider::create_client_with_env(
+            "copilot-optional",
+            Some("OWNED_TOKEN"),
+            &HashMap::from([(
+                "copilot-optional".into(),
+                serde_json::from_value(json!({"provider_type":"copilot","base_url":base})).unwrap(),
+            )]),
+            None,
+            |_| Err(VarError::NotPresent),
+        )
+        .unwrap();
+        let codex = style == ApiStyle::Responses;
+        let model_name = if codex { "owned-codex" } else { "owned-chat" };
+        let crate::provider::AnyModel::Copilot(model) = client.completion_model(model_name) else {
+            panic!("expected the production Copilot adapter");
+        };
+        let read = ReadTool::new(None, None, None, 100).with_workspace(root.path());
+        let grep = GrepTool::new(None, None, 100).with_workspace(root.path());
+        let schemas = [
+            (ReadTool::NAME, read.parameters()),
+            (GrepTool::NAME, grep.parameters()),
+        ];
+
+        let serve = async {
+            let (mut socket, request) = accept_request(&listener).await;
+            let path = if codex {
+                "/responses"
+            } else {
+                "/chat/completions"
+            };
+            assert_eq!(
+                request.head.lines().next(),
+                Some(format!("POST {path} HTTP/1.1").as_str())
+            );
+            let body = request.json();
+            let tools = body["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 2);
+            for (name, original) in &schemas {
+                let mut tools = tools.iter();
+                let function = if codex {
+                    tools.find(|tool| tool["name"] == *name).unwrap()
+                } else {
+                    &tools
+                        .find(|tool| tool["function"]["name"] == *name)
+                        .unwrap()["function"]
+                };
+                let params = &function["parameters"];
+                if codex {
+                    assert_eq!(function["strict"], true);
+                    assert_eq!(params["additionalProperties"], false);
+                    let properties = original["properties"].as_object().unwrap();
+                    let was_required = original["required"].as_array().unwrap();
+                    let required = params["required"].as_array().unwrap();
+                    assert_eq!(required.len(), properties.len());
+                    for (key, property) in properties {
+                        let key_value = json!(key);
+                        assert!(required.contains(&key_value));
+                        let encoded = &params["properties"][key.as_str()];
+                        if was_required.contains(&key_value) {
+                            assert_eq!(encoded, property);
+                        } else {
+                            assert_eq!(encoded["type"], json!([property["type"], "null"]));
+                            assert!(encoded.get("default").is_none());
+                        }
+                    }
+                } else {
+                    assert!(function.get("strict").is_none());
+                    assert_eq!(params, original);
+                }
+            }
+            if !codex {
+                respond_sse(&mut socket, &reply(style, 1)).await;
+                return;
+            }
+
+            // Model the required keys on the strict wire. Setting unused arguments
+            // to null leaves the two read windows independently selectable.
+            let calls = [
+                (
+                    "line",
+                    ReadTool::NAME,
+                    json!({"path":"sample.txt","offset":1,"limit":1}),
+                ),
+                (
+                    "character",
+                    ReadTool::NAME,
+                    json!({"path":"sample.txt",
+                    "character_offset":line_marker.len()+2,"character_limit":char_marker.len()}),
+                ),
+                ("search", GrepTool::NAME, json!({"pattern":line_marker})),
+            ];
+            let mut output = Vec::new();
+            let mut events = String::new();
+            for (index, (id, name, chosen)) in calls.into_iter().enumerate() {
+                let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+                let mut args: serde_json::Map<String, Value> = tool["parameters"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|key| (key.as_str().unwrap().into(), Value::Null))
+                    .collect();
+                args.extend(chosen.as_object().unwrap().clone());
+                let item = json!({
+                    "type":"function_call","id":format!("fc_{id}"),"call_id":id,
+                    "name":name,"arguments":Value::Object(args).to_string(),"status":"completed"
+                });
+                events.push_str(&format!(
+                    "event: response.output_item.done\ndata: {}\n\n",
+                    json!({
+                        "type":"response.output_item.done","sequence_number":index,
+                        "output_index":index,"item":item
+                    })
+                ));
+                output.push(item);
+            }
+            events.push_str(&format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type":"response.completed","sequence_number":output.len(),
+                    "response":{"id":"resp_optional","object":"response","created_at":0,
+                        "status":"completed","model":model_name,"output":output}
+                })
+            ));
+            respond_sse(&mut socket, &events).await;
+            drop(socket);
+
+            let (mut socket, request) = accept_request(&listener).await;
+            let result = request.json();
+            let input = result["input"].as_array().unwrap();
+            for (id, marker, excluded) in [
+                ("line", line_marker, char_marker),
+                ("character", char_marker, line_marker),
+                ("search", line_marker, char_marker),
+            ] {
+                let result = input
+                    .iter()
+                    .find(|item| item["type"] == "function_call_output" && item["call_id"] == id)
+                    .expect("tool result sent back to Copilot");
+                let output = result["output"].to_string();
+                assert!(output.contains(marker), "{id}: {output}");
+                assert!(!output.contains(excluded), "{id}: {output}");
+            }
+            respond_sse(&mut socket, &reply(style, 1)).await;
+        };
+        let drive = async {
+            let agent = rig::agent::AgentBuilder::new(model)
+                .tool(read)
+                .tool(grep)
+                .default_max_turns(3)
+                .build();
+            let mut stream = agent
+                .stream_chat("Inspect the sample", Vec::<Message>::new())
+                .await;
+            let mut finished = false;
+            while let Some(item) = stream.next().await {
+                if let rig::agent::MultiTurnStreamItem::FinalResponse(response) = item.unwrap() {
+                    assert_eq!(response.output, "COPILOT_DONE");
+                    finished = true;
+                }
+            }
+            assert!(finished);
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, crate::startup::heap_future(|| drive));
+        })
+        .await
+        .unwrap();
+    }
+}

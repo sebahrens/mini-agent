@@ -764,11 +764,37 @@ enum ChatApiResponse<T> {
     Err(ChatApiErrorResponse),
 }
 
+// Only used for tools whose argument decoders accept null as omission.
+fn allow_null_for_optional_properties(schema: &mut serde_json::Value) {
+    let required = schema.get("required").cloned();
+    let required = required.as_ref().and_then(serde_json::Value::as_array);
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for (name, property) in properties {
+        if required.is_some_and(|required| required.iter().any(|key| key == name.as_str())) {
+            continue;
+        }
+        if let Some(property) = property.as_object_mut()
+            && let Some(kind) = property.get_mut("type")
+            && kind.is_string()
+            && *kind != "null"
+        {
+            *kind = json!([kind, "null"]);
+            property.remove("default");
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CompletionModel<H = reqwest::Client> {
     client: Client<H>,
     pub model: String,
     pub strict_tools: bool,
+    nullable_optional_responses_tools: &'static [&'static str],
     pub tool_result_array_content: bool,
     pub intent: CopilotIntent,
 }
@@ -783,6 +809,7 @@ where
             client,
             model: model.into(),
             strict_tools: false,
+            nullable_optional_responses_tools: &[],
             tool_result_array_content: false,
             intent: CopilotIntent::default(),
         }
@@ -790,6 +817,14 @@ where
 
     pub fn with_strict_tools(mut self) -> Self {
         self.strict_tools = true;
+        self
+    }
+
+    /// Allow null for optional typed properties of the specified Responses tools.
+    ///
+    /// Their argument decoders must treat null like an omitted property.
+    pub fn with_nullable_optional_responses_tools(mut self, tools: &'static [&'static str]) -> Self {
+        self.nullable_optional_responses_tools = tools;
         self
     }
 
@@ -862,7 +897,17 @@ where
         request.tools = request
             .tools
             .into_iter()
-            .map(responses_api::ResponsesToolDefinition::with_strict)
+            .map(|mut tool| {
+                if tool.kind == "function"
+                    && !tool.strict
+                    && self
+                        .nullable_optional_responses_tools
+                        .contains(&tool.name.as_str())
+                {
+                    allow_null_for_optional_properties(&mut tool.parameters);
+                }
+                tool.with_strict()
+            })
             .collect();
         Ok(request)
     }

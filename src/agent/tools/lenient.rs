@@ -92,6 +92,13 @@ fn boolean<'de, D: Deserializer<'de>>(
     }
 }
 
+/// Preserve ordinary boolean decoding while treating null like an omitted flag.
+pub(crate) fn null_default_bool<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Option::<bool>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// A boolean that defaults to false and also accepts `"true"` / `"false"`.
 pub(crate) fn flag<'de, D: Deserializer<'de>>(
     deserializer: D,

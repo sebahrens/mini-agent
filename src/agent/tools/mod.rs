@@ -1001,11 +1001,11 @@ pub struct ReadArgs {
     pub pages: Option<String>,
     /// PDF only: attach the selected pages as images/a document even when
     /// they have a text layer (figures, charts, image-only tables).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::null_default_bool")]
     pub visual: bool,
     /// Images only: keep the original pixels instead of downscaling to the
     /// provider's useful resolution.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::null_default_bool")]
     #[cfg_attr(not(feature = "multimodal"), allow(dead_code))]
     pub full_resolution: bool,
 }

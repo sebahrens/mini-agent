@@ -1510,7 +1510,13 @@ impl AnyClient {
             }
             AnyClient::Gemini(c) => AnyModel::Gemini(c.completion_model(name)),
             AnyClient::Ollama(c) => AnyModel::Ollama(c.completion_model(name)),
-            AnyClient::Copilot(c) => AnyModel::Copilot(c.completion_model(name)),
+            AnyClient::Copilot(c) => AnyModel::Copilot(
+                c.completion_model(name)
+                    .with_nullable_optional_responses_tools(&[
+                        <crate::agent::tools::read::ReadTool as rig::tool::Tool>::NAME,
+                        <crate::agent::tools::grep::GrepTool as rig::tool::Tool>::NAME,
+                    ]),
+            ),
         }
     }
 
