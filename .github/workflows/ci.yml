@@ -2884,7 +2884,8 @@ jobs:
               args: '--no-default-features --features mcp,js'
               mcp: true
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    # Allow for a cold macOS compile (mini-agent-disvr).
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 120 || 75 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -2920,22 +2921,25 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' && (matrix.feature.name == 'mcp-js' || (matrix.os == 'windows-latest' && matrix.feature.name != 'default')) }}
           cache-on-failure: true
 
-      - name: Test deterministic and real platform path acceptance
+      - name: Test platform paths and private storage
         shell: bash
-        run: cargo test --locked ${{ matrix.feature.args }} platform_paths_acceptance
-
-      - name: Test resolver and artifact-owner contract
-        shell: bash
+        env:
+          TEST_MCP: ${{ matrix.feature.mcp }}
         run: |
-          cargo test --locked ${{ matrix.feature.args }} app_paths_matrix
-          cargo test --locked ${{ matrix.feature.args }} persistent_artifact_ownership
-
-      - name: Test migration and portable filename contract
-        shell: bash
-        run: |
-          cargo test --locked ${{ matrix.feature.args }} legacy_path_migration
-          cargo test --locked ${{ matrix.feature.args }} portable_filename_policy
-          cargo test --locked ${{ matrix.feature.args }} path_containment
+          filters=(
+            platform_paths_acceptance
+            app_paths_matrix
+            persistent_artifact_ownership
+            legacy_path_migration
+            portable_filename_policy
+            path_containment
+            config_persistence_permissions
+            session_storage_permissions
+          )
+          if [[ "$TEST_MCP" == 'true' ]]; then
+            filters+=(mcp_oauth_identity mcp_oauth_migration mcp_oauth_storage_security)
+          fi
+          cargo test --locked ${{ matrix.feature.args }} --bin mini-agent -- "${filters[@]}" --test-threads=1
 
       - name: Test checked Windows workspace replacement
         if: matrix.os == 'windows-latest' && matrix.feature.name == 'default'
@@ -2988,12 +2992,6 @@ jobs:
             cargo test --locked $test -- --exact --ignored --nocapture --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-
-      - name: Test config and session private storage
-        shell: bash
-        run: |
-          cargo test --locked ${{ matrix.feature.args }} config_persistence_permissions
-          cargo test --locked ${{ matrix.feature.args }} session_storage_permissions
 
       - name: Test native Windows bounded project trust readers
         if: matrix.os == 'windows-latest' && matrix.feature.name == 'default'
@@ -3055,14 +3053,6 @@ jobs:
           if (-not ($native -match '^test result: ok\. 5 passed; 0 failed; 0 ignored;')) {
             throw 'Native Windows MCP lease experiment did not execute exactly five passing tests'
           }
-
-      - name: Test MCP OAuth credential storage
-        if: matrix.feature.mcp
-        shell: bash
-        run: |
-          cargo test --locked ${{ matrix.feature.args }} mcp_oauth_identity
-          cargo test --locked ${{ matrix.feature.args }} mcp_oauth_migration
-          cargo test --locked ${{ matrix.feature.args }} mcp_oauth_storage_security
 
       - name: Write machine-readable platform result
         if: always()
