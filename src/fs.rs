@@ -2514,24 +2514,21 @@ fn atomic_write_platform(
             return Err(error);
         }
     };
-    let rename_result =
-        match cancellation.publish(|| Ok(rename_entry(&directory, &temp_name, &leaf, mode))) {
-            Ok(result) => result,
-            Err(error) => {
-                drop(temp);
-                unlink_owned_temp(&directory, &temp_name, &temp_identity);
-                return Err(error);
-            }
-        };
-    if rename_result < 0 {
-        #[cfg(test)]
-        eprintln!("ATOMIC_WRITE_FAILED=platform_rename");
-        let error = std::io::Error::last_os_error();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = temp.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
+    let publication = cancellation
+        .publish(|| {
+            // Capture errno before diagnostics or publication bookkeeping.
+            Ok(if rename_entry(&directory, &temp_name, &leaf, mode) < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            })
+        })
+        .and_then(|rename| {
+            atomic_write_stage("platform_rename", rename).inspect_err(|_| {
+                let _ = temp.set_permissions(std::fs::Permissions::from_mode(0o600));
+            })
+        });
+    if let Err(error) = publication {
         drop(temp);
         unlink_owned_temp(&directory, &temp_name, &temp_identity);
         return Err(error);
@@ -3646,6 +3643,42 @@ mod tests {
     use super::*;
 
     use crate::tests::support::temp::TempDir;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_create_publication_collision_keeps_winner_and_reports_already_exists() {
+        let directory = TempDir::new_canonical("atomic-create-collision");
+        let path = directory.path().join("writer.lock");
+        let (cancellation, probe) =
+            AtomicWriteCancellation::with_blocking_publication_probe_for_test();
+
+        std::thread::scope(|scope| {
+            let contender = scope.spawn(|| {
+                atomic_write_within_sync_impl(
+                    directory.path(),
+                    &path,
+                    b"contender",
+                    None,
+                    None,
+                    AtomicWriteMode::CreateNew,
+                    AtomicWriteDurability::Sync,
+                    AtomicWriteFailure::None,
+                    &cancellation,
+                )
+            });
+            probe.wait_until_reached();
+            let winner = atomic_create_sync(&path, b"winner");
+            probe.resume();
+
+            winner.expect("publish the winner while the contender is paused before rename");
+            let error = contender.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+            assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        });
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"winner");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn lexical_normalize_table() {
