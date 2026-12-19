@@ -70,6 +70,16 @@ def child(binary, output, work, port):
         f'base_url = "http://127.0.0.1:{port}/v1"\napi_style = "completions"\n',
         encoding="utf-8",
     )
+    # Hosted elevated runners can create files owned by Administrators. Give
+    # only this fresh fixture tree the current token's owner so mini-agent can
+    # establish its normal private ACLs.
+    user = subprocess.check_output(["whoami.exe"], text=True).strip()
+    ownership = subprocess.run(
+        ["icacls.exe", work, "/setowner", user, "/T", "/Q"],
+        capture_output=True, text=True,
+    )
+    if ownership.returncode:
+        raise RuntimeError(f"cannot set fixture owner: {ownership.stdout}{ownership.stderr}")
     screen = Screen(WIDTH, HEIGHT)
     with subprocess.Popen(
         [binary, "--provider", "probe", "--no-session", "--no-tools", "--no-sandbox"],
