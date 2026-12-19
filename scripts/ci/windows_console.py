@@ -105,6 +105,18 @@ class Screen:
         return rows
 
 
+def enable_vt_output(console):
+    import msvcrt
+
+    get_mode = api("GetConsoleMode", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
+    set_mode = api("SetConsoleMode", W.BOOL, W.HANDLE, W.DWORD)
+    handle = msvcrt.get_osfhandle(console.fileno())
+    mode = W.DWORD()
+    require(get_mode(handle, C.byref(mode)))
+    require(set_mode(handle, mode.value | 0x0001 | 0x0004))
+
+
+
 def run(command, width, height, output, drive):
     """Launch command in ConPTY while draining the native host's UTF-8/VT pipe."""
     import msvcrt

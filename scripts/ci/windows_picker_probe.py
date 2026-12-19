@@ -16,7 +16,7 @@ import threading
 import time
 
 from stub_provider import Handler, stream_chunks
-from windows_console import Screen, run
+from windows_console import Screen, enable_vt_output, run
 
 WIDTH, HEIGHT = 100, 32
 HOLD = 10.25
@@ -64,7 +64,8 @@ def child(binary, output, work, port):
     })
     (work / "config" / "config.toml").write_text(
         'provider = "probe"\nmodel = "gpt-4o"\n'
-        'mcp_servers = {}\nmodels_catalog_refresh_days = 0\nupdate_check = false\n'
+        'mcp_servers = {}\nenable_exa_mcp = false\nenable_context7_mcp = false\n'
+        'enable_grepapp_mcp = false\nmodels_catalog_refresh_days = 0\nupdate_check = false\n'
         '[api_keys]\nprobe = "fixture-token"\n'
         '[custom_providers.probe]\nprovider_type = "openai"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\napi_style = "completions"\n',
@@ -81,9 +82,19 @@ def child(binary, output, work, port):
     if ownership.returncode:
         raise RuntimeError(f"cannot set fixture owner: {ownership.stdout}{ownership.stderr}")
     screen = Screen(WIDTH, HEIGHT)
+    command = [binary, "--provider", "probe", "--no-session", "--no-tools", "--no-sandbox"]
+    with (
+        open("CONIN$", "rb") as console_input,
+        open("CONOUT$", "wb") as console_output,
+        (output / "app-stderr.log").open("wb") as app_stderr,
+    ):
+        enable_vt_output(console_output)
+        return sample_application(command, work, output, screen, console_input, console_output, app_stderr)
+
+
+def sample_application(command, work, output, screen, console_input, console_output, app_stderr):
     with subprocess.Popen(
-        [binary, "--provider", "probe", "--no-session", "--no-tools", "--no-sandbox"],
-        cwd=work,
+        command, cwd=work, stdin=console_input, stdout=console_output, stderr=app_stderr,
     ) as app:
         try:
             with (output / "screen.jsonl").open("w", buffering=1, encoding="utf-8") as capture:
@@ -104,6 +115,7 @@ def child(binary, output, work, port):
                         previous, last_write, max_gap = rows, now, 0
                     last_sample = now
                     time.sleep(0.005)
+            (output / "app-exit.txt").write_text(f"{app.returncode}\n", encoding="utf-8")
             return app.returncode
         finally:
             if app.poll() is None:
