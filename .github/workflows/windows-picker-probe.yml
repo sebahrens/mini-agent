@@ -1,0 +1,76 @@
+name: Windows slash picker release probe
+
+on:
+  workflow_dispatch:
+  # A new workflow can run on this branch before default-branch registration.
+  push:
+    branches: [fix/win-picker-probe]
+    paths:
+      - '.github/workflows/windows-picker-probe.yml'
+      - 'scripts/ci/windows_console.py'
+      - 'scripts/ci/windows_picker_probe.py'
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  probe:
+    if: github.repository == 'sebahrens/mini-agent'
+    name: Probe published ${{ matrix.tag }}
+    runs-on: windows-2025
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: v1.12.2
+            commit: 7231b328d18681a6475d12aa3f6e717dcf8821e7
+          - tag: v1.12.3
+            commit: e2d05824417a3492da4de5bc6b4e698c3be61aa1
+    env:
+      RELEASE_TAG: ${{ matrix.tag }}
+      RELEASE_COMMIT: ${{ matrix.commit }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify published archive before extracting
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $name = 'mini-agent-x86_64-pc-windows-msvc.tar.gz'
+          $asset = "inputs/$name"
+          gh release download $env:RELEASE_TAG --repo $repo --pattern $name --pattern SHA256SUMS --dir inputs
+          if ($LASTEXITCODE) { throw "release download failed" }
+          $match = @(Get-Content inputs/SHA256SUMS | Where-Object { $_ -match "  $([regex]::Escape($name))$" })
+          $digest = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
+          if ($match.Count -ne 1 -or $match[0] -cne "$digest  $name") { throw "release checksum mismatch" }
+          gh attestation verify $asset --repo $repo --signer-workflow "$repo/.github/workflows/release.yml" `
+            --source-ref "refs/tags/$env:RELEASE_TAG" --source-digest $env:RELEASE_COMMIT `
+            --deny-self-hosted-runners --format json | Set-Content -Encoding utf8 inputs/attestation.json
+          if ($LASTEXITCODE) { throw "release attestation verification failed" }
+          Write-Host "Verified $env:RELEASE_TAG / $env:RELEASE_COMMIT / sha256:$digest"
+          tar.exe -xzf $asset -C inputs mini-agent.exe
+          if ($LASTEXITCODE) { throw "release archive extraction failed" }
+
+      - name: Probe native console cells and ConPTY bytes
+        shell: pwsh
+        run: |
+          python scripts/ci/windows_picker_probe.py inputs/mini-agent.exe evidence "${env:RUNNER_TEMP}/picker-probe"
+
+      - name: Upload console samples, terminal bytes and provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-picker-${{ matrix.tag }}
+          path: |
+            evidence/
+            inputs/attestation.json
+            inputs/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
