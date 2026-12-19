@@ -321,7 +321,7 @@ class GitRuntimeCiTests(unittest.TestCase):
 
     def test_release_arm_musl_compile_budget_override_is_target_scoped(self):
         workflow = CHECK_PACKAGE_METADATA.parse_yaml_document(self.release)
-        job = workflow["jobs"]["build-static"]
+        job = workflow["jobs"]["musl-git"]
         step = next(step for step in job["steps"]
                     if step.get("name") == "Build the guarded static Git payload")
         variable = "MINI_AGENT_GIT_COMPILE_TIMEOUT_SECONDS"
@@ -338,19 +338,29 @@ class GitRuntimeCiTests(unittest.TestCase):
         self.assertIn('collect-sources: "true"', windows)
         self.assertLess(windows.index('collect-sources: "true"'), windows.index('Generate third-party license inventories'))
         static = job_body(self.release, "build-static")
-        self.assertIn('--native-sources-output "$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"', static)
-        self.assertLess(static.index('--native-sources-output'), static.index('Generate third-party license inventories'))
-        self.assertIn('MINI_AGENT_GIT_NATIVE_RECORD=', static)
-        # Keep the exact approved cross-architecture provision and relative Cross input.
-        self.assertIn('docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130', static)
-        self.assertIn('tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0', static)
+        producer = job_body(self.release, "musl-git")
+        self.assertIn('--native-sources-output "$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"', producer)
+        self.assertNotIn("setup-qemu-action", self.release)
+        jobs = CHECK_PACKAGE_METADATA.parse_yaml_document(self.release)["jobs"]
+        self.assertEqual(jobs["musl-git"]["runs-on"], "${{ matrix.os }}")
+        self.assertCountEqual(jobs["musl-git"]["strategy"]["matrix"]["include"], [
+            {"os": "ubuntu-latest", "target": "x86_64-unknown-linux-musl"},
+            {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-musl"},
+        ])
+        self.assertIn("musl-git", jobs["build-static"]["needs"])
+        for name in ("musl-git", "native-git-sources"):
+            artifact = f"name: {name}-" + "${{ matrix.target }}"
+            self.assertIn(artifact, producer)
+            self.assertLess(static.index(artifact), static.index("Generate third-party license inventories"))
+        self.assertIn('chmod 700 "$relative" "$relative/git" "$relative/git-remote-http" "$relative/git-remote-https"', static)
+        self.assertLess(static.index("MINI_AGENT_GIT_NATIVE_RECORD="), static.index("Generate third-party license inventories"))
         self.assertIn('MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative', static)
-        for body in (windows, static):
+        for body in (windows, producer):
             self.assertIn('name: native-git-sources-${{ matrix.target }}', body)
             self.assertIn('path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}', body)
             self.assertIn('if-no-files-found: error', body)
         source = job_body(self.release, "corresponding-source")
-        self.assertIn('needs: [verify-tag, package-metadata, build-static, build-windows]', source)
+        self.assertIn('needs: [verify-tag, package-metadata, musl-git, build-windows]', source)
         self.assertIn('pattern: native-git-sources-*', source)
         self.assertIn('for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-musl aarch64-unknown-linux-musl;', source)
         self.assertIn('test -s "$record"', source)

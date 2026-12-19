@@ -185,9 +185,59 @@ jobs:
           overwrite: true
           retention-days: 30
 
+  musl-git:
+    name: Native Git (${{ matrix.target }})
+    needs: [verify-tag, package-metadata]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the guarded static Git payload
+        shell: bash
+        env:
+          MINI_AGENT_GIT_COMPILE_TIMEOUT_SECONDS: ${{ matrix.target == 'aarch64-unknown-linux-musl' && vars.MINI_AGENT_GIT_ARM64_MUSL_COMPILE_TIMEOUT_SECONDS || '' }}
+        run: |
+          relative="target/git-runtime-payloads/${{ matrix.target }}"
+          bundle="$GITHUB_WORKSPACE/$relative"
+          python3 scripts/build-git-runtime-musl.py \
+            --target '${{ matrix.target }}' --output "$bundle" \
+            --native-sources-output "$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
+          {
+            echo "MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative"
+            echo "MINI_AGENT_GIT_NATIVE_SOURCE_ROOT=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload target Git bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: musl-git-${{ matrix.target }}
+          path: ${{ env.MINI_AGENT_GIT_RUNTIME_BUNDLE }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - name: Upload verified native Git sources
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-git-sources-${{ matrix.target }}
+          path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   build-static:
     name: ${{ matrix.target }}-static
-    needs: [verify-tag, package-metadata]
+    needs: [verify-tag, package-metadata, musl-git]
     strategy:
       fail-fast: false
       matrix:
@@ -212,26 +262,29 @@ jobs:
         with:
           tool: cross@0.2.5
 
-      - name: Enable ARM64 C toolchain emulation
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      # Cross needs an x86-64 host. Only the Alpine C toolchain runs on
+      # the target architecture. Bind the transferred bundle to its record
+      # when generating notices, before either Cargo invocation.
+      - name: Download target Git bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          platforms: arm64
-          image: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          name: musl-git-${{ matrix.target }}
+          path: target/git-runtime-payloads/${{ matrix.target }}
 
-      - name: Build the guarded static Git payload
+      - name: Download matching native sources
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: native-git-sources-${{ matrix.target }}
+          path: ${{ runner.temp }}/native-git-sources-${{ matrix.target }}
+
+      - name: Restore bundle modes and select native record
         shell: bash
-        env:
-          MINI_AGENT_GIT_COMPILE_TIMEOUT_SECONDS: ${{ matrix.target == 'aarch64-unknown-linux-musl' && vars.MINI_AGENT_GIT_ARM64_MUSL_COMPILE_TIMEOUT_SECONDS || '' }}
         run: |
           relative="target/git-runtime-payloads/${{ matrix.target }}"
-          bundle="$GITHUB_WORKSPACE/$relative"
-          python3 scripts/build-git-runtime-musl.py \
-            --target '${{ matrix.target }}' --output "$bundle" \
-            --native-sources-output "$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
+          chmod 700 "$relative" "$relative/git" "$relative/git-remote-http" "$relative/git-remote-https"
+          chmod 600 "$relative/bundle.manifest"
           {
             echo "MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative"
-            echo "MINI_AGENT_GIT_NATIVE_SOURCE_ROOT=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
             echo "MINI_AGENT_GIT_NATIVE_RECORD=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}/native-components.json"
           } >> "$GITHUB_ENV"
 
@@ -303,15 +356,6 @@ jobs:
           path: |
             ${{ env.CANONICAL_BINARY }}-${{ matrix.target }}.tar.gz
             ${{ env.CANONICAL_BINARY }}-lite-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-      - name: Upload verified native Git sources
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: native-git-sources-${{ matrix.target }}
-          path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}
           if-no-files-found: error
           overwrite: true
           retention-days: 30
@@ -414,7 +458,7 @@ jobs:
 
   corresponding-source:
     name: Corresponding Source
-    needs: [verify-tag, package-metadata, build-static, build-windows]
+    needs: [verify-tag, package-metadata, musl-git, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -464,9 +508,38 @@ jobs:
           overwrite: true
           retention-days: 30
 
+  inventory-resolution:
+    needs: package-metadata
+    runs-on: ubuntu-latest
+    outputs:
+      digests: ${{ steps.resolve.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: "1.96.0"
+
+      - name: Fetch locked crate metadata
+        run: cargo fetch --locked
+
+      - name: Resolve locked archive inventories independently of the builders
+        id: resolve
+        shell: bash
+        run: |
+          digests=$(python3 scripts/release_artifacts.py inventory-digests \
+            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin aarch64-apple-darwin \
+            x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+            x86_64-pc-windows-msvc aarch64-pc-windows-msvc)
+          echo "digests=$digests" >> "$GITHUB_OUTPUT"
+
   archive-smoke:
     name: Smoke ${{ matrix.target }} archives
-    needs: [package-metadata, build, build-static, build-windows]
+    needs: [package-metadata, inventory-resolution, build, build-static, build-windows]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -526,23 +599,14 @@ jobs:
           name: archives-${{ matrix.target }}
           path: smoke-input
 
-      # The smoke checks each archive's THIRD_PARTY_LICENSES against
-      # `cargo metadata --locked --offline` for the archive's target and
-      # feature set, so the locked crate sources must be present.
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: "1.96.0"
-
-      - name: Fetch locked crate metadata
-        run: cargo fetch --locked
-
       - name: Smoke exact full and lite archives
         env:
           RELEASE_VERSION: ${{ needs.package-metadata.outputs.version }}
           RELEASE_TARGET: ${{ matrix.target }}
           RELEASE_EXECUTABLE: ${{ matrix.executable }}
           JS_EXPECTATION: ${{ matrix.js_expectation }}
+          FULL_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['default'] }}
+          LITE_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['no-default'] }}
         run: |
           python3 scripts/release_artifacts.py smoke \
             --archive "smoke-input/mini-agent-$RELEASE_TARGET.tar.gz" \
@@ -550,14 +614,16 @@ jobs:
             --expected-version "$RELEASE_VERSION" \
             --expect-js "$JS_EXPECTATION" \
             --inventory-target "$RELEASE_TARGET" \
-            --inventory-features default
+            --inventory-features default \
+            --expected-inventory-digest "$FULL_DIGEST"
           python3 scripts/release_artifacts.py smoke \
             --archive "smoke-input/mini-agent-lite-$RELEASE_TARGET.tar.gz" \
             --executable-name "$RELEASE_EXECUTABLE" \
             --expected-version "$RELEASE_VERSION" \
             --expect-js no \
             --inventory-target "$RELEASE_TARGET" \
-            --inventory-features no-default
+            --inventory-features no-default \
+            --expected-inventory-digest "$LITE_DIGEST"
 
   checksums:
     name: SHA256SUMS

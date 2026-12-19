@@ -770,6 +770,10 @@ steps:
             SCRIPT.parents[1] / ".github/workflows/release.yml"
         ).read_text(encoding="utf-8")
         mutations = (
+            ("release_artifacts.py inventory-digests", "release_artifacts.py skip"),
+            ('--expected-inventory-digest "$FULL_DIGEST"', ""),
+            ('--expected-inventory-digest "$LITE_DIGEST"', ""),
+            ("fromJSON(needs.inventory-resolution.outputs.digests)", "fromJSON(steps.builder.outputs.digests)"),
             ('--expect-js "$JS_EXPECTATION"', "--expect-js no"),
             ('js_expectation: "unavailable"', 'js_expectation: "yes"'),
             ("bash scripts/install-ci-bubblewrap.sh", "true # skipped bubblewrap"),

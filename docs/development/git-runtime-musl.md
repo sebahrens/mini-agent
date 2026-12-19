@@ -2,8 +2,11 @@
 
 The two musl release targets use native C compilers inside an explicit Alpine
 3.24.1 image, selected as `linux/amd64` or `linux/arm64`. The image index, curl
-8.23.0 source hash, Git source hash and Git policy patch are pinned. ARM64 builds
-on an x86-64 runner require the release workflow's pinned QEMU setup step.
+8.23.0 source hash, Git source hash and Git policy patch are pinned. The release workflow
+runs each Alpine build on a matching native runner. The Rust Cross jobs run
+on x86-64 and download the same-run bundle and its verified sources by target.
+They restore executable modes and check the bundle against the source record
+during license generation. Local ARM64 builds on x86-64 still need emulation.
 
 Build the payload from the repository root:
 

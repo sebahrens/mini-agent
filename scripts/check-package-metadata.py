@@ -35,7 +35,6 @@ CANONICAL_GPL3_LICENSE_SHA256 = (
     "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
 )
 APPROVED_RELEASE_ACTIONS = {
-    ("docker/setup-qemu-action", "v3"): "c7c53464625b32c7a7e944ae62b3e17d2b600130",
     ("actions/checkout", "v7.0.1"): "3d3c42e5aac5ba805825da76410c181273ba90b1",
     (
         "actions-rust-lang/setup-rust-toolchain",
@@ -470,9 +469,22 @@ def validate_workflow(text: str, binary: str) -> list[str]:
                 f"--locked so Cargo.lock is authoritative: {command.strip()!r}"
             )
     errors.extend(validate_release_version_source(text))
+    resolver = _workflow_job(text, "inventory-resolution")
+    for required in (
+        "needs: package-metadata",
+        "cargo fetch --locked",
+        "python3 scripts/release_artifacts.py inventory-digests",
+        "digests: ${{ steps.resolve.outputs.digests }}",
+    ):
+        if required not in resolver:
+            errors.append(f"native-smoke requires independent inventory resolution: {required}")
     archive_smoke_job = _workflow_job(text, "archive-smoke")
     archive_smoke_fragments = (
-        "needs: [package-metadata, build, build-static, build-windows]",
+        "needs: [package-metadata, inventory-resolution, build, build-static, build-windows]",
+        "FULL_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['default'] }}",
+        "LITE_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['no-default'] }}",
+        '--expected-inventory-digest "$FULL_DIGEST"',
+        '--expected-inventory-digest "$LITE_DIGEST"',
         "name: archives-${{ matrix.target }}",
         "bash scripts/install-ci-bubblewrap.sh",
         "kernel.apparmor_restrict_unprivileged_userns=0",

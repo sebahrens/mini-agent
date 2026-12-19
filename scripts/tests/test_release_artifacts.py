@@ -156,7 +156,18 @@ class ReleaseArtifactManifestTests(unittest.TestCase):
             ),
         )
         smoke_job = workflow.split("  archive-smoke:", 1)[1].split("\n  checksums:", 1)[0]
-        self.assertIn("cargo fetch --locked", smoke_job)
+        resolver = workflow.split("  inventory-resolution:", 1)[1].split("  archive-smoke:", 1)[0]
+        self.assertIn("cargo fetch --locked", resolver)
+        self.assertNotIn("cargo fetch", smoke_job)
+        self.assertNotIn("setup-rust-toolchain", smoke_job)
+        targets = [line.split()[1] for line in smoke_job.split("    steps:", 1)[0].splitlines()
+                   if line.strip().startswith("target: ")]
+        self.assertEqual(8, len(set(targets)))
+        for target in targets:
+            self.assertEqual(1, resolver.count(target))
+        for variant, variable in (("default", "FULL_DIGEST"), ("no-default", "LITE_DIGEST")):
+            self.assertIn(f"fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['{variant}']", smoke_job)
+            self.assertIn(f'--expected-inventory-digest "${variable}"', smoke_job)
         self.assertEqual(2, smoke_job.count('--inventory-target "$RELEASE_TARGET"'))
         self.assertIn("--expect-js \"$JS_EXPECTATION\" \\\n            --inventory-target", smoke_job)
         self.assertIn("--inventory-features default", smoke_job)
@@ -400,6 +411,35 @@ class ReleaseArchiveLayoutTests(unittest.TestCase):
                 metadata_loader=resolved_metadata,
             )
         self.assertEqual(2, count)
+
+    def test_independent_inventory_resolution(self) -> None:
+        with mock.patch.object(RELEASE, "_cargo_metadata", side_effect=resolved_metadata) as loader:
+            digests = RELEASE.locked_digests([TARGET, "other"])
+        self.assertEqual(4, loader.call_count)
+        native = b"Native-Component: git 2.56.0\n"
+        git = {"name": "git", "version": "2.56.0"}
+        with mock.patch.object(RELEASE.inventory_format, "git_component", return_value=git):
+            def verify(data, features, digest):
+                with tempfile.TemporaryDirectory() as directory:
+                    return RELEASE.verify_third_party_inventory(
+                        self.archive(directory, self.base_members(data)), target=TARGET,
+                        features=features, expected_digest=digest,
+                        metadata_loader=mock.Mock(side_effect=AssertionError("unexpected Cargo call")),
+                    )
+
+            full = digests[TARGET]["default"]
+            lite = digests[TARGET]["no-default"]
+            self.assertEqual(2, verify(INVENTORY + native, "default", full))
+            lite_data = inventory(RESOLVED, features="--no-default-features") + native
+            self.assertEqual(2, verify(lite_data, "no-default", lite))
+            for data, digest in [
+                (INVENTORY, full), (INVENTORY + native, ""), (INVENTORY + native, lite),
+                (INVENTORY + native, digests["other"]["default"]),
+                (inventory(RESOLVED[:1]) + native, full), (lite_data, full),
+                (inventory(RESOLVED, target="other") + native, full),
+            ]:
+                with self.assertRaises(RELEASE.ReleaseArtifactError):
+                    verify(data, "default", digest)
 
     def test_inventory_missing_a_resolved_package_fails(self) -> None:
         def loader(target: str, no_default_features: bool) -> dict:

@@ -48,9 +48,12 @@ not used because `cargo-bundle-licenses` (already used by the Conda source recip
 compile vendored C into the binary, and reports "NOT FOUND" for crates without a license file.
 
 Each build job generates the full and lite inventories for its target before packaging, and
-`scripts/package-release-binary.py` requires the generated format. The archive smoke then re-runs
-`cargo metadata --locked --offline` for the archive's target and feature set on the clean runner and
-fails unless the packaged inventory names every resolved package:
+`scripts/package-release-binary.py` requires the generated format. An independent Ubuntu job runs
+`cargo metadata --locked --offline` for each target and feature set while the archives build.
+Each native smoke runner compares the complete package and version set against the matching
+digest from that job and checks the pinned Git component before executing the binary.
+This keeps Rust installation and dependency fetching off the eight smoke runners.
+A standalone smoke resolves the inventory locally by default.
 
 ```bash
 python3 scripts/third_party_licenses.py generate --target x86_64-unknown-linux-gnu \
@@ -394,8 +397,11 @@ On both Ubuntu GNU runners (x86-64 and ARM64), it explicitly installs the native
 The action leaves macOS on its system toolchain; musl and Windows retain their separate payload
 provisioning paths. Cargo's guarded Git bootstrap never installs missing packages itself.
 
-The ARM64 musl Git C compilation runs under QEMU with a default 3,600-second budget;
-native and x86-64 musl compilation retain 900 seconds. To tune the ARM64 release lane,
+The musl Git payloads compile on matching native Ubuntu runners. Both Rust Cross jobs
+use x86-64 runners and consume the corresponding Git bundle and native record from
+the same workflow run. Corresponding Source assembly can begin once the musl and
+Windows records are ready, independently of the static Rust builds. The default
+Git compile budget is 3,600 seconds for ARM64 musl and 900 seconds for x86-64 musl. To tune the ARM64 release lane,
 set the repository variable `MINI_AGENT_GIT_ARM64_MUSL_COMPILE_TIMEOUT_SECONDS` under
 Settings → Secrets and variables → Actions → Variables. It accepts an integer from 1 to
 86,400; blank or unset uses the target default. The static payload step forwards it through

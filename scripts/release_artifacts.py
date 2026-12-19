@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -337,12 +338,35 @@ def _cargo_metadata(target: str, no_default_features: bool) -> dict[str, Any]:
     )
 
 
+def package_digest(target: str, features: str, packages: set[tuple[str, str]]) -> str:
+    """Bind the complete package set to one target and Cargo feature selection."""
+    if not packages:
+        raise ReleaseArtifactError("empty release dependency resolution")
+    payload = json.dumps([target, features, sorted(packages)], separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def locked_digests(targets: list[str]) -> dict[str, dict[str, str]]:
+    """Run on a clean runner independently of the archive builders."""
+    return {
+        target: {
+            features: package_digest(
+                target, features,
+                inventory_format.expected_package_names(_cargo_metadata(target, lite)),
+            )
+            for features, lite in INVENTORY_FEATURES.items()
+        }
+        for target in targets
+    }
+
+
 def verify_third_party_inventory(
     archive: Path,
     *,
     target: str,
     features: str,
     metadata_loader: Callable[[str, bool], Mapping[str, Any]] = _cargo_metadata,
+    expected_digest: str | None = None,
 ) -> int:
     """Require the archive's inventory to name every package of its build.
 
@@ -363,6 +387,19 @@ def verify_third_party_inventory(
         except UnicodeDecodeError as error:
             raise ReleaseArtifactError("THIRD_PARTY_LICENSES is not UTF-8") from error
     try:
+        if expected_digest is not None:
+            # The reference comes from the independent same-run Cargo job,
+            # never from the archive or a manifest produced by its builder.
+            inventory = inventory_format.parse_inventory(text)
+            packages = inventory["packages"]
+            if (inventory["target"] != target
+                    or inventory["features"] != ("--no-default-features" if no_default_features else "default")
+                    or package_digest(target, features, packages) != expected_digest):
+                raise ReleaseArtifactError("archive inventory differs from locked release resolution")
+            git = inventory_format.git_component(inventory_format.ROOT)
+            if not git or (git["name"], git["version"]) not in inventory["native_components"]:
+                raise ReleaseArtifactError("archive inventory omits the pinned native Git component")
+            return len(packages)
         metadata = metadata_loader(target, no_default_features)
         return inventory_format.verify_inventory(
             text,
@@ -383,6 +420,7 @@ def smoke_archive(
     inventory_target: str,
     inventory_features: str,
     metadata_loader: Callable[[str, bool], Mapping[str, Any]] = _cargo_metadata,
+    expected_digest: str | None = None,
 ) -> None:
     if not archive.is_file() or archive.is_symlink():
         raise ReleaseArtifactError(f"release archive is not a regular file: {archive}")
@@ -394,6 +432,7 @@ def smoke_archive(
         target=inventory_target,
         features=inventory_features,
         metadata_loader=metadata_loader,
+        expected_digest=expected_digest,
     )
     install_parent = _smoke_install_parent()
     with tempfile.TemporaryDirectory(
@@ -462,7 +501,10 @@ def parser() -> argparse.ArgumentParser:
     candidate_set = subcommands.add_parser("validate-set")
     candidate_set.add_argument("--root", type=Path, required=True)
     candidate_set.add_argument("--expected-file", type=Path, required=True)
+    resolutions = subcommands.add_parser("inventory-digests")
+    resolutions.add_argument("targets", nargs="+")
     smoke = subcommands.add_parser("smoke")
+    smoke.add_argument("--expected-inventory-digest", help="Independent locked resolution from this release run")
     smoke.add_argument("--archive", type=Path, required=True)
     smoke.add_argument("--executable-name", required=True)
     smoke.add_argument("--expected-version", required=True)
@@ -486,7 +528,9 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     try:
-        if args.command == "manifest":
+        if args.command == "inventory-digests":
+            print(json.dumps(locked_digests(args.targets), separators=(",", ":")))
+        elif args.command == "manifest":
             build_manifest(args.root, args.expected_file, args.manifest)
         elif args.command == "verify":
             verify_manifest(args.root, args.expected_file, args.manifest)
@@ -500,8 +544,9 @@ def main() -> int:
                 args.expect_js,
                 inventory_target=args.inventory_target,
                 inventory_features=args.inventory_features,
+                expected_digest=args.expected_inventory_digest,
             )
-    except ReleaseArtifactError as error:
+    except (ReleaseArtifactError, inventory_format.InventoryError) as error:
         print(f"release artifact validation failed: {error}", file=sys.stderr)
         return 1
     return 0
