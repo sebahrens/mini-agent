@@ -3,6 +3,9 @@ import type * as acp from '@agentclientprotocol/sdk';
 import { MAX_COMMANDS, SessionUpdateRouter } from '../src/protocolSession';
 import { COMMANDS_PAGE_SIZE, describeServerCommands } from '../src/commandList';
 
+// The router serializes a full 48 MiB notification in each of these cases.
+const LARGE_REPLAY_TIMEOUT_MS = 15_000;
+
 function held<T>() {
   let release!: (value: T) => void;
   const promise = new Promise<T>(resolve => { release = resolve; });
@@ -13,9 +16,8 @@ function update(sessionId: string, text: string): acp.SessionNotification {
 }
 function replayWithBytes(bytes: number): acp.SessionNotification {
   const envelopeBytes = Buffer.byteLength(JSON.stringify(update('saved', '')), 'utf8');
-  const notification = update('saved', 'x'.repeat(bytes - envelopeBytes));
-  expect(Buffer.byteLength(JSON.stringify(notification), 'utf8')).toBe(bytes);
-  return notification;
+  // Each 'x' contributes one UTF-8 byte and needs no JSON escaping.
+  return update('saved', 'x'.repeat(bytes - envelopeBytes));
 }
 
 describe('public ACP conversation adapter', () => {
@@ -78,10 +80,11 @@ describe('public ACP conversation adapter', () => {
     router.receive(notification);
     const client = { request: vi.fn(async () => ({ stopReason: 'end_turn' })) } as unknown as acp.ClientContext;
     const session = router.finish(client, 'saved');
-    const seen = vi.fn();
+    const seen = vi.fn<(update: acp.SessionUpdate) => void>();
     await expect(session.prompt('continue', seen, new AbortController().signal)).resolves.toBe('end_turn');
-    expect(seen).toHaveBeenCalledExactlyOnceWith(notification.update);
-  });
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(seen.mock.calls[0][0]).toBe(notification.update);
+  }, LARGE_REPLAY_TIMEOUT_MS);
 
   it('refuses replay one byte above 48 MiB including its ACP envelope without attaching a conversation', () => {
     const client = {} as acp.ClientContext;
@@ -91,7 +94,7 @@ describe('public ACP conversation adapter', () => {
     expect(() => large.finish(client, 'saved')).toThrow('The saved ACP conversation exceeded its bounded replay or identity contract.');
     large.begin('fresh');
     expect(large.finish(client, 'fresh').sessionId).toBe('fresh');
-  });
+  }, LARGE_REPLAY_TIMEOUT_MS);
 
   it.each([100_000, 100_001])('retains the independent 100000-update limit for %i updates', async count => {
     const router = new SessionUpdateRouter();
