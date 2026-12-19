@@ -7,20 +7,20 @@ class Zerostack < Formula
   on_macos do
     if Hardware::CPU.intel?
       url "https://github.com/sebahrens/mini-agent/releases/download/v1.12.3/mini-agent-x86_64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "b4ef59d1214470d4a7c25d33dff32904acbfdf16000ee454da57a0003b46d235"
     else
       url "https://github.com/sebahrens/mini-agent/releases/download/v1.12.3/mini-agent-aarch64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "bcd9669ecde7d753ef344af86690f27fd5a5d56f6d90f8dfbd7196a56d17d092"
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
       url "https://github.com/sebahrens/mini-agent/releases/download/v1.12.3/mini-agent-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "ddadde05a5fc09bbcacc6eb0075bb31366241a1706a83aab2ca29cee5fae0826"
     else
       url "https://github.com/sebahrens/mini-agent/releases/download/v1.12.3/mini-agent-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "f2ef290f686870adcb5b3c1d27d1246b71180a716d768c872d449f7ae5064e61"
     end
   end
 
