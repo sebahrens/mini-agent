@@ -2,13 +2,6 @@ name: Windows slash picker release probe
 
 on:
   workflow_dispatch:
-  # A new workflow can run on this branch before default-branch registration.
-  push:
-    branches: [fix/win-picker-probe]
-    paths:
-      - '.github/workflows/windows-picker-probe.yml'
-      - 'scripts/ci/windows_console.py'
-      - 'scripts/ci/windows_picker_probe.py'
 
 permissions:
   contents: read
