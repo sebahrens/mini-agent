@@ -8,6 +8,10 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [1.12.3] - 2026-12-18
 
+### Post-release source update (2026-12-20)
+
+- The mini-agent TUI now reports idle, working, and blocked states to Herdr automatically. Herdr Core can distinguish approval requests from questions. This change is available in source builds after the v1.12.3 tag. The original v1.12.3 downloads do not include it.
+
 ### Fixed
 
 - Slash command suggestions stay visible while an agent is working. Pausing on a partial command such as `/mod` no longer causes the transcript to flash through the list. The spinner continues to update while the agent waits for a response.

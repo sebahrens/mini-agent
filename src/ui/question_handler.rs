@@ -433,6 +433,10 @@ mod tests {
         let id = request.id.clone();
         let mut renderer = Renderer::for_app_test().unwrap();
         let mut state = QuestionState::begin(request, &mut renderer).unwrap();
+        assert_eq!(
+            renderer.prompt_activity(),
+            crate::ui::terminal::AgentActivity::WaitingForUserAnswer
+        );
         let header = &renderer.permission_prompt.as_ref().unwrap().tool;
         assert!(header.starts_with("[question 1/2]"), "{header}");
         assert!(!header.contains(&id), "the internal id is not shown");

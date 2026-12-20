@@ -1580,6 +1580,16 @@ impl Renderer {
         }
     }
 
+    // Questions share the permission overlay. Keep the kind set by the
+    // question handler across repaints until the overlay closes.
+    pub(crate) fn prompt_activity(&self) -> crate::ui::terminal::AgentActivity {
+        use crate::ui::terminal::AgentActivity::*;
+        match self.last_activity {
+            Some(WaitingForUserAnswer) => WaitingForUserAnswer,
+            _ => WaitingForApproval,
+        }
+    }
+
     /// Announce `activity` in the terminal title when it changed, and emit
     /// the enabled notification and prompt-mark sequences for the change.
     /// A no-op unless one of them is enabled.
@@ -1601,6 +1611,12 @@ impl Renderer {
         } else {
             String::new()
         };
+        if self.activity_signals.herdr {
+            out.push_str(&crate::ui::terminal::herdr_status(
+                self.last_activity,
+                activity,
+            ));
+        }
         self.last_activity = Some(activity);
         let title_changed = self.title_status && self.title_activity != Some(activity);
         if title_changed {

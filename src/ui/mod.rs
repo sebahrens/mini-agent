@@ -259,7 +259,7 @@ fn draw_main_frame(
         input.adopt_wrap_rows(width, text, rows);
     }
     renderer.set_activity(if run.is_running && renderer.permission_prompt.is_some() {
-        crate::ui::terminal::AgentActivity::WaitingForApproval
+        renderer.prompt_activity()
     } else if run.is_running {
         crate::ui::terminal::AgentActivity::Working
     } else {

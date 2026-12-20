@@ -1008,6 +1008,9 @@ impl<'a> App<'a> {
         renderer.set_reduce_motion(reduce_motion);
         renderer.set_title_status(ui.cfg.resolve_terminal_title() && !screen_reader);
         renderer.set_activity_signals(crate::ui::terminal::ActivitySignals {
+            herdr: ["HC_TERMINAL_ID", "HERDR_PANE_ID"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|id| !id.is_empty())),
             notify: ui.cfg.resolve_terminal_notify(),
             prompt_marks: ui.cfg.resolve_terminal_prompt_marks(),
             min_turn_secs: ui.cfg.resolve_terminal_notify_min_secs(),

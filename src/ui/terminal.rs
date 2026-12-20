@@ -718,6 +718,8 @@ const TEARDOWN_ORDER: [TerminalAction; 8] = [
 /// How long teardown waits for reports the terminal already sent to arrive
 /// before discarding queued input.
 const INPUT_DRAIN_GRACE: Duration = Duration::from_millis(15);
+// Clear only a report we sent. A resumed TUI must announce even unchanged activity.
+static HERDR_REPORTED: AtomicBool = AtomicBool::new(false);
 static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
 
 /// Options fixed for the lifetime of the terminal attachment.
@@ -802,6 +804,9 @@ impl TerminalOperations for SystemTerminal {
                 Ok(())
             }
             TerminalAction::LeaveAlternate => {
+                if HERDR_REPORTED.swap(false, Ordering::Relaxed) {
+                    let _ = stdout.write_all(b"\x1b]7501;state=clear\x1b\\");
+                }
                 if FOCUS_REPORTING.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     let _ = stdout.write_all(b"\x1b[?1004l");
                 }
@@ -843,6 +848,28 @@ impl AgentActivity {
     }
 }
 
+fn herdr_sequence(previous: Option<AgentActivity>, next: AgentActivity) -> String {
+    if previous == Some(next) {
+        return String::new();
+    }
+    let fields = match next {
+        AgentActivity::Idle => "idle",
+        AgentActivity::Working => "working",
+        AgentActivity::WaitingForApproval => "blocked:kind=permission",
+        AgentActivity::WaitingForUserAnswer => "blocked:kind=question",
+    };
+    format!("\x1b]7501;state={fields}:app=mini-agent\x1b\\")
+}
+
+pub(crate) fn herdr_status(previous: Option<AgentActivity>, next: AgentActivity) -> String {
+    let active = HERDR_REPORTED.load(Ordering::Relaxed);
+    let sequence = herdr_sequence(if active { previous } else { None }, next);
+    if !active {
+        HERDR_REPORTED.store(true, Ordering::Relaxed);
+    }
+    sequence
+}
+
 /// OSC 0 (icon name and window title) announcing `activity`. The text is a
 /// fixed product name and label, never model or tool output.
 pub(crate) fn title_sequence(activity: AgentActivity) -> String {
@@ -857,6 +884,7 @@ pub(crate) fn title_sequence(activity: AgentActivity) -> String {
 /// `terminal_notify`, `terminal_prompt_marks`), besides the title.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ActivitySignals {
+    pub herdr: bool,
     pub notify: crate::config::TerminalNotify,
     pub prompt_marks: bool,
     /// A finished turn shorter than this is not announced.
@@ -1715,6 +1743,23 @@ mod tests {
         let mut buffer = [0u8; 64];
         let read = slave.read(&mut buffer).unwrap();
         assert_eq!(&buffer[..read], b"Z");
+    }
+
+    #[test]
+    fn herdr_reports_each_root_activity_once() {
+        use AgentActivity::*;
+        for (activity, fields) in [
+            (Idle, "idle"),
+            (Working, "working"),
+            (WaitingForApproval, "blocked:kind=permission"),
+            (WaitingForUserAnswer, "blocked:kind=question"),
+        ] {
+            let expected = format!("\x1b]7501;state={fields}:app=mini-agent\x1b\\");
+            assert_eq!(herdr_sequence(None, activity), expected);
+            assert_eq!(herdr_sequence(Some(activity), activity), "");
+            let previous = if activity == Idle { Working } else { Idle };
+            assert_eq!(herdr_sequence(Some(previous), activity), expected);
+        }
     }
 
     fn notify(style: crate::config::TerminalNotify) -> ActivitySignals {
