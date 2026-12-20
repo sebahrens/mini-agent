@@ -1103,7 +1103,9 @@ mod slash_picker_contract {
         );
 
         let mut input = InputEditor::new();
-        input.set_agent_names(vec!["review".into()]);
+        let names = crate::context::agents::main_picker_names(&[("review".into(), String::new())]);
+        assert_eq!(names, ["herdr", "review"]);
+        input.set_agent_names(names);
         typed(&mut input, "/agent ");
         let Some(Picker::Prefixed(list, _)) = input.picker.as_ref() else {
             panic!("/agent opens a sub-picker");

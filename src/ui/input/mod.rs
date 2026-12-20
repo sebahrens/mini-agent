@@ -566,8 +566,7 @@ impl InputEditor {
     }
 
     /// Persona `(name, description)` pairs for the `@agent:<name>` rows; the
-    /// caller passes the same trusted list whose names it gives
-    /// [`Self::set_agent_names`]. Descriptions are drawn, never matched.
+    /// child registry excludes main-only personas. Descriptions are drawn, never matched.
     #[cfg(feature = "subagents")]
     pub(crate) fn set_agent_mentions(&mut self, entries: Vec<(String, String)>) {
         self.agent_mentions = entries

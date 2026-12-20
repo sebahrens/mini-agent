@@ -47,6 +47,22 @@ Task-specific schema/provenance adapters and reasoning-budget accounting follow
 the `subagents` feature; portable metadata and provider tests retain their helpers.
 Main-agent definition loading remains available when subagents are disabled.
 
+## Coordinate workers with Herdr
+
+Run `/agent herdr` in the main mini-agent TUI, then give it a task. For example,
+“Have two read-only workers trace how this project loads and saves settings.
+Compare their findings, check the cited lines, and summarize the gaps.”
+
+The persona favors native `task` briefs for independent investigations. For
+interactive work it can use `herdr` in a Herdr pane or `hc` in Herdr Core
+through the shell. It tracks workers, checks results, and leaves approval
+decisions to you. Separate CLI sessions have their own permissions and costs.
+
+Selecting the persona starts no workers and grants no tools. With delegation
+unavailable it works locally. The built-in persona is main-only, so it does
+not appear in the `task` picker or as `@agent:herdr`. Use `/agent default`
+to clear it. A trusted custom persona named `herdr` takes precedence.
+
 ## Background tasks
 
 Set `run_in_background: true` on an ordinary `task` call to return a task ID

@@ -488,3 +488,20 @@ fn every_mode_prompt_embeds_the_shared_delegation_rule() {
         assert!(!text.contains("listing test files"), "{name}");
     }
 }
+
+#[test]
+fn herdr_selects_a_main_persona_without_changing_permissions() {
+    let root = crate::tests::support::temp::TempDir::new_canonical("herdr-persona");
+    let binding = crate::paths::WorkspaceBinding::capture(root.path()).unwrap();
+    let mut context = make_context(&[]);
+    context.agent_definitions = crate::context::agents::load_for_workspace_binding(&binding);
+    let result = apply_main_agent("herdr", &mut context, &None).unwrap();
+    assert_eq!(context.current_agent_name.as_deref(), Some("herdr"));
+    assert_eq!(result.prompt_mode, PromptModeOutcome::None);
+    assert!(!result.prompt_applied);
+    assert!(
+        !crate::context::agents::available_names_for_workspace(Some(&binding))
+            .iter()
+            .any(|name| name == "herdr")
+    );
+}

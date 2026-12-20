@@ -1713,6 +1713,35 @@ pub fn load() -> HashMap<String, AgentDefinition> {
     load_base(paths)
 }
 
+#[cfg(feature = "subagents")]
+pub(crate) fn main_picker_names(entries: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<_> = entries.iter().map(|(name, _)| name.clone()).collect();
+    names.extend(
+        EMBEDDED
+            .get_dir("main")
+            .expect("embedded main personas")
+            .files()
+            .filter_map(|file| file.path().file_stem()?.to_str().map(str::to_owned)),
+    );
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+// Main-only personas are separate from the cached child registry used by
+// task, @agent mentions and specialist lookups. Trusted overrides still win.
+fn with_main_personas(
+    mut agents: HashMap<String, AgentDefinition>,
+) -> HashMap<String, AgentDefinition> {
+    let main = EMBEDDED.get_dir("main").expect("embedded main personas");
+    let missing = crate::context::load_embedded_files(main, "md")
+        .into_iter()
+        .filter(|(name, _)| !agents.contains_key(name));
+    let defaults = normalize_agent_definitions(missing);
+    merge_definitions(&mut agents, defaults, AgentDefinitionSource::Embedded);
+    agents
+}
+
 /// Load agent definitions while resolving project overrides through the same
 /// captured workspace capability used by the session's filesystem tools.
 /// Global definitions remain process-scoped; only project-owned definitions
@@ -1720,7 +1749,7 @@ pub fn load() -> HashMap<String, AgentDefinition> {
 pub(crate) fn load_for_workspace_binding(
     workspace: &crate::paths::WorkspaceBinding,
 ) -> HashMap<String, AgentDefinition> {
-    (*shared_for_workspace_binding(workspace)).clone()
+    with_main_personas((*shared_for_workspace_binding(workspace)).clone())
 }
 
 /// The cached persona map for `workspace`, shared without cloning prompts.
@@ -3004,6 +3033,23 @@ pub(crate) mod tests {
 
         drop(workspace);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn herdr_is_main_only_and_respects_user_overrides() {
+        let mut main = with_main_personas(HashMap::new());
+        assert!(main["herdr"].prompt.contains("herdr agent start"));
+        assert!(main["herdr"].prompt.contains("task_result"));
+        assert!(main["herdr"].mode.is_none());
+        assert!(EMBEDDED.get_file("herdr.md").is_none());
+        main.insert(
+            "herdr".into(),
+            parse_for_test("herdr", "custom instructions"),
+        );
+        assert_eq!(
+            with_main_personas(main)["herdr"].prompt,
+            "custom instructions"
+        );
     }
 
     #[test]

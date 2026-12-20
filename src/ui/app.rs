@@ -1056,13 +1056,12 @@ impl<'a> App<'a> {
         });
         #[cfg(not(feature = "agent-skills"))]
         let skill_commands: Option<PendingSkillCommands> = None;
-        // The /agent sub-picker and the `@agent:` rows read the same trusted
-        // persona source as the task tool's enum.
+        // /agent includes main-only personas. @agent stays scoped to the task registry.
         #[cfg(feature = "subagents")]
         {
             let (entries, write_names) =
                 crate::context::agents::persona_picker_lists(Some(&ui.workspace));
-            input.set_agent_names(entries.iter().map(|(name, _)| name.clone()).collect());
+            input.set_agent_names(crate::context::agents::main_picker_names(&entries));
             input.set_agent_mentions(entries);
             input.set_agent_write_names(write_names);
         }
@@ -6950,7 +6949,7 @@ impl<'a> App<'a> {
             let (entries, write_names) =
                 crate::context::agents::persona_picker_lists(Some(&self.ui.workspace));
             self.input
-                .set_agent_names(entries.iter().map(|(name, _)| name.clone()).collect());
+                .set_agent_names(crate::context::agents::main_picker_names(&entries));
             self.input.set_agent_mentions(entries);
             self.input.set_agent_write_names(write_names);
         }
