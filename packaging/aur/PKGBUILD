@@ -2,7 +2,7 @@
 # Upstream: https://github.com/sebahrens/mini-agent
 
 pkgname=zerostack-bin
-pkgver=1.12.3
+pkgver=1.12.4
 pkgrel=1
 pkgdesc="Minimalistic coding agent written in Rust, optimized for memory footprint and performance"
 arch=('x86_64' 'aarch64')
@@ -23,8 +23,8 @@ source_aarch64=(
     "LICENSE::https://raw.githubusercontent.com/sebahrens/mini-agent/v${pkgver}/LICENSE"
 )
 
-sha256sums_x86_64=('ddadde05a5fc09bbcacc6eb0075bb31366241a1706a83aab2ca29cee5fae0826' '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
-sha256sums_aarch64=('f2ef290f686870adcb5b3c1d27d1246b71180a716d768c872d449f7ae5064e61' '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
+sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000' '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
+sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000' '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
 
 package() {
     install -Dm755 mini-agent "${pkgdir}/usr/bin/mini-agent"

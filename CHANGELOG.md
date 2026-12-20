@@ -6,6 +6,13 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.12.4] - 2026-12-20
+
+### Added
+
+- Use `/agent herdr` to coordinate subagents from the main TUI. The persona assigns scoped work, follows up with interactive Herdr workers, and checks their results.
+- Herdr now shows when mini-agent is working, idle, or waiting for input. Herdr Core distinguishes permission requests from questions. No configuration is needed, and exiting the TUI clears the status.
+
 ## [1.12.3] - 2026-12-18
 
 ### Post-release source update (2026-12-20)
@@ -2831,7 +2838,9 @@ as 1.9.3; all of its changes ship in 1.9.4.
 
 Thanks to sebahrens and platon2001 for the release work.
 
-[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.2...HEAD
+[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.4...HEAD
+[1.12.4]: https://github.com/sebahrens/mini-agent/compare/v1.12.3...v1.12.4
+[1.12.3]: https://github.com/sebahrens/mini-agent/compare/v1.12.2...v1.12.3
 [1.12.2]: https://github.com/sebahrens/mini-agent/compare/v1.10.4...v1.12.2
 [1.12.1]: https://github.com/sebahrens/mini-agent/compare/v1.10.4...v1.12.1
 [1.10.4]: https://github.com/sebahrens/mini-agent/compare/v1.9.4...v1.10.4
