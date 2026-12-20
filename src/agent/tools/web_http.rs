@@ -3512,34 +3512,28 @@ mod web_local_and_reprompt_tests {
 
     #[tokio::test(start_paused = true)]
     async fn unchanged_destination_set_after_a_long_prompt_is_not_asked_again() {
-        let peer = Peer::new(vec![]);
+        let peer = Peer::new(vec![Peer::response("approved")]);
         let mut client = fixture_client(&peer);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         client.ask_tx = Some(tx);
         client.permission = Some(web_deadline_tests::standard_checker());
-        // The transport target refuses connections, so nothing real is awaited
-        // after approval; a second prompt would show up in `rx`.
-        client.test_resolution = Some((
-            vec![SocketAddr::new("93.184.216.34".parse().unwrap(), 80)],
-            vec!["127.0.0.1:1".parse().unwrap()],
-        ));
-        let fetch = client.execute(
-            "http://fixture.invalid/docs",
-            get_request(),
-            "web_fetch",
-            true,
-        );
+        let url = format!("http://fixture.invalid:{}/docs", peer.address.port());
+        let fetch = client.execute(&url, get_request(), "web_fetch", true);
         let user = async {
             let first = rx.recv().await.unwrap().into_permission();
             tokio::time::sleep(Duration::from_secs(12)).await;
+            // Keep the simulated approval delay, then use real time for the
+            // loopback socket so auto-advance cannot outrun the peer.
+            tokio::time::resume();
             first
                 .reply
                 .send(crate::permission::ask::UserDecision::AllowOnce)
                 .unwrap();
         };
         let (result, ()) = tokio::join!(fetch, user);
-        let error = result.unwrap_err().to_string();
-        assert!(!error.contains("timed out"), "{error}");
+        let (_, page) = result.expect("approved request reaches the fixture");
+        assert_eq!(page.text, "approved");
+        assert_eq!(peer.count(), 1);
         assert!(
             rx.try_recv().is_err(),
             "no second prompt for an unchanged set"
