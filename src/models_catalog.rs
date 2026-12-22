@@ -474,8 +474,17 @@ pub(crate) fn catalog_provider_names() -> Vec<&'static str> {
 /// Unknown gateways remain unknown; this lookup does not guess from model names.
 #[cfg(feature = "multimodal")]
 pub(crate) fn model_image_input(provider: &str, model: &str) -> Option<bool> {
-    let (provider, model) = catalog_key(provider, model)?;
-    CATALOG.image_input.get(provider)?.get(&model).copied()
+    let listed = catalog_key(provider, model)
+        .and_then(|(provider, model)| CATALOG.image_input.get(provider)?.get(&model).copied());
+    listed.or_else(|| retired_text_only(provider, model).then_some(false))
+}
+
+/// Text-only OpenAI ids that models.dev no longer lists. Compatible gateways
+/// still serve them, and an unknown model is assumed to accept images, so
+/// without this a catalog refresh would start sending them image blocks.
+#[cfg(feature = "multimodal")]
+fn retired_text_only(provider: &str, model: &str) -> bool {
+    provider == "openai" && matches!(model, "gpt-3.5-turbo" | "gpt-4" | "o3-mini")
 }
 
 /// `/models` line naming the catalog in use and its age.
@@ -1106,6 +1115,23 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(flash(&gemini), Some(newest));
+    }
+
+    #[cfg(feature = "multimodal")]
+    #[test]
+    fn retired_openai_text_only_ids_stay_text_only() {
+        for model in ["gpt-3.5-turbo", "gpt-4", "o3-mini"] {
+            assert_eq!(
+                super::model_image_input("openai", model),
+                Some(false),
+                "{model}"
+            );
+        }
+        assert_eq!(super::model_image_input("openai", "gpt-4.1"), Some(true));
+        assert_eq!(
+            super::model_image_input("openai", "owned-unknown-gateway"),
+            None
+        );
     }
 
     #[test]
