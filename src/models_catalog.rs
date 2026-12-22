@@ -955,12 +955,12 @@ mod tests {
         let entry = super::catalog_entries("anthropic")
             .unwrap()
             .iter()
-            .find(|entry| entry.id == "claude-sonnet-4-5")
-            .expect("embedded claude-sonnet-4-5");
+            .find(|entry| entry.id == "claude-haiku-4-5")
+            .expect("embedded claude-haiku-4-5");
         for (provider, model) in [
-            ("bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
-            ("bedrock", "anthropic.claude-sonnet-4-5"),
-            ("vertex", "claude-sonnet-4-5@20250929"),
+            ("bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+            ("bedrock", "anthropic.claude-haiku-4-5"),
+            ("vertex", "claude-haiku-4-5@20251001"),
         ] {
             let mapped = super::catalog_entry(provider, model)
                 .unwrap_or_else(|| panic!("{provider}/{model}"));
@@ -968,7 +968,7 @@ mod tests {
             assert_eq!(mapped.input_price, entry.input_price);
             assert_eq!(
                 super::model_max_output(provider, model),
-                super::model_max_output("anthropic", "claude-sonnet-4-5")
+                super::model_max_output("anthropic", "claude-haiku-4-5")
             );
         }
         assert!(super::catalog_entry("bedrock", "amazon.nova-pro-v1:0").is_none());
@@ -984,8 +984,8 @@ mod tests {
                 "meta-llama/llama-3.3-70b-instruct",
             ),
             (
-                "mistral.mistral-large-2407-v1:0",
-                "mistralai/mistral-large-2407",
+                "mistral.pixtral-large-2502-v1:0",
+                "mistralai/pixtral-large-2502",
             ),
             ("openai.gpt-oss-120b-1:0", "openai/gpt-oss-120b"),
         ] {
@@ -994,9 +994,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{bedrock} must resolve to {slug}"));
             assert_eq!(entry.id, slug);
         }
-        assert!(super::catalog_entry("ollama", "claude-sonnet-4-5").is_none());
+        assert!(super::catalog_entry("ollama", "claude-haiku-4-5").is_none());
         assert_eq!(
-            crate::config::Config::catalog_context_window("vertex", "claude-sonnet-4-5@20250929"),
+            crate::config::Config::catalog_context_window("vertex", "claude-haiku-4-5@20251001"),
             entry.context_length.map(u64::from)
         );
     }
@@ -1110,14 +1110,23 @@ mod tests {
 
     #[test]
     fn unlisted_newer_claude_ids_inherit_the_family_entry() {
-        let listed = super::catalog_entry("anthropic", "claude-fable-5-1").unwrap();
-        let inherited = super::catalog_entry("anthropic", "claude-fable-5-2").unwrap();
+        // The newest listed Fable 5 comes from the catalog, so a refresh that
+        // adds a release does not invalidate this test.
+        let minor = |id: &str| id.strip_prefix("claude-fable-5-")?.parse::<u32>().ok();
+        let listed = super::catalog_entries("anthropic")
+            .unwrap()
+            .iter()
+            .filter(|entry| minor(&entry.id).is_some())
+            .max_by_key(|entry| minor(&entry.id))
+            .expect("a listed claude-fable-5-N");
+        let unlisted = format!("claude-fable-5-{}", minor(&listed.id).unwrap() + 1);
+        let inherited = super::catalog_entry("anthropic", &unlisted).unwrap();
         assert_eq!(inherited.id, listed.id);
         assert_eq!(inherited.context_length, listed.context_length);
         assert_eq!(inherited.input_price, listed.input_price);
-        let notice = super::inheritance_notice("anthropic", "claude-fable-5-2").unwrap();
-        assert!(notice.contains("claude-fable-5-1"), "{notice}");
-        assert!(super::inheritance_notice("anthropic", "claude-fable-5-1").is_none());
+        let notice = super::inheritance_notice("anthropic", &unlisted).unwrap();
+        assert!(notice.contains(&*listed.id), "{notice}");
+        assert!(super::inheritance_notice("anthropic", &listed.id).is_none());
         // Aliases and older unlisted ids are never guessed.
         assert!(super::catalog_entry("anthropic", "claude-custom-alias").is_none());
         assert!(super::catalog_entry("anthropic", "claude-3-7-sonnet").is_none());
