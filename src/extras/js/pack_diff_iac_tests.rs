@@ -424,14 +424,32 @@ async fn scan_secrets_is_bounded_on_adversarial_input() {
           () => scan_secrets('\n'.repeat(1000000)),
           () => scan_secrets('token'.repeat(150000)),
           () => scan_secrets('password' + ' '.repeat(1000000) + 'x'),
+          () => scan_secrets('password=' + 'a'.repeat(2000000)),
+          () => scan_secrets('password=' + 'a'.repeat(2000000) + '\n' + aws),
+          () => scan_secrets('password=' + 'a'.repeat(16384) + '\npassword=' + 'b'.repeat(16385) + '\npassword=abcdefgh12'),
         ];
         const out = tries.map(f => { try { return f().length } catch (e) { return e.name } });
         out.join(',') + ':' + (Date.now() - t0 < 20000)"##;
     let tool = tool_for(ModelEffectProfile::Full);
     let started = std::time::Instant::now();
     let got = run(&tool, code).await;
-    assert_eq!(got, "0,0,0,0,1,0,1001,1001,0,0,0,0,0,0:true");
+    assert_eq!(got, "0,0,0,0,1,0,1001,1001,0,0,0,0,0,0,1,2,3:true");
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn scan_secrets_overlong_assigned_value_keeps_later_findings() {
+    let code = r##"
+        const aws = 'AK' + 'IA' + 'A'.repeat(16);
+        const r = scan_secrets('password=' + 'a'.repeat(2000000) + '\nk=' + aws + '\npassword=abcdefgh12');
+        const small = scan_secrets('password=abcdefgh12');
+        JSON.stringify([r, small])"##;
+    let tool = tool_for(ModelEffectProfile::Full);
+    let got = run(&tool, code).await;
+    assert_eq!(
+        got,
+        r#"[[{"rule":"generic_secret_assignment","line":1,"preview":"aaaa... (2000000 chars)"},{"rule":"aws_access_key_id","line":2,"preview":"AKIA... (20 chars)"},{"rule":"generic_secret_assignment","line":3,"preview":"abc... (10 chars)"}],[{"rule":"generic_secret_assignment","line":1,"preview":"abc... (10 chars)"}]]"#
+    );
 }
 
 #[tokio::test]
