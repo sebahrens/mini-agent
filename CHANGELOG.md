@@ -6,6 +6,18 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.12.5] - 2026-12-22
+
+### Security
+
+- The JavaScript tool and learned skills now run on QuickJS-ng 0.18.0 through rquickjs 0.15. This fixes use-after-free bugs in the previously bundled engine (RUSTSEC-2026-0709).
+
+### Changed
+
+- JavaScript code can no longer catch an out-of-memory or interrupt error and continue. The run stops and reports the failure.
+- Column numbers in JavaScript error locations can differ slightly from earlier versions.
+- The bundled model list and prices are current as of 2026-12-22.
+
 ## [1.12.4] - 2026-12-20
 
 ### Added
@@ -2838,7 +2850,8 @@ as 1.9.3; all of its changes ship in 1.9.4.
 
 Thanks to sebahrens and platon2001 for the release work.
 
-[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.4...HEAD
+[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.5...HEAD
+[1.12.5]: https://github.com/sebahrens/mini-agent/compare/v1.12.4...v1.12.5
 [1.12.4]: https://github.com/sebahrens/mini-agent/compare/v1.12.3...v1.12.4
 [1.12.3]: https://github.com/sebahrens/mini-agent/compare/v1.12.2...v1.12.3
 [1.12.2]: https://github.com/sebahrens/mini-agent/compare/v1.10.4...v1.12.2
