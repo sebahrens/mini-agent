@@ -174,7 +174,8 @@ release BUMP:
 # Run after bumping Cargo.toml version (syncs version strings, no network needed)
 pre-release: sync-version
     @echo "=== pre-release done: version synced across all packaging files ==="
-    @echo "Next: just add-tag, wait for GitHub release, then: just post-release"
+    @echo "Next: commit and push the bump, wait for ci-success on main for that commit, then: just add-tag"
+    @echo "After the GitHub release is published: just post-release"
 
 # Run after the GitHub release has been published (needs tag archive + binaries to be available)
 release-checksums:

@@ -282,6 +282,31 @@ the metadata they validate is the metadata in the commit they tag. Both also run
 `cargo test --locked` before anything is pushed or tagged; `just add-tag` re-checks that the tree
 is still clean after the tests.
 
+## Release timing: tag only after `main` CI is green
+
+`just release` pushes the bump commit and the tag back to back. That starts three workflows at
+once: the `main` CI run, the tag CI run and the Release run. They compete for the same hosted
+runners, macOS above all, and the tag CI run cannot reuse `main` results that do not exist yet.
+For v1.12.4 that took the Release run 2 h 46 min (about 30 min queued before the builds, about
+35 min queued for a second macOS runner, 21 min waiting for the tag CI run). The build legs
+themselves took 35-67 min; the remainder of a run without queueing is an estimate, not a
+measurement, and no duration is promised.
+
+For a normal release, separate the push from the tag:
+
+1. Bump `Cargo.toml`, update `CHANGELOG.md`, run `just pre-release`, then commit as
+   `bump to vX.Y.Z` and push the branch (the steps `just release` performs, minus the tag).
+2. Wait until the `ci-success` check of that exact commit is green on `main`
+   (`gh run list --workflow ci.yml --branch main --commit "$(git rev-parse HEAD)"`, then
+   `gh run watch RUN_ID --exit-status`).
+3. Run `just add-tag`. It re-runs `cargo test --locked`, validates the metadata, and creates and
+   pushes only the tag.
+
+The tag CI run then reuses the ordinary test and Clippy results from step 2 (see below) and runs
+only the tag-only gates, and the Release run no longer waits behind a full CI matrix. Use
+`just release` only when the competition does not matter, for example for a prerelease. Tagging
+early is still correct, only slower: `verify-ci` waits for the tag's own `ci-success`.
+
 ## CI gate before release
 
 A release is built and published only from a commit CI has passed:
