@@ -579,8 +579,8 @@ not native containment.
 
 ### Realm isolation
 
-The locked realm gate passes with `rquickjs`, `rquickjs-core`, and `rquickjs-sys` 0.12.2, whose
-vendored QuickJS reports version 0.15.1. Within one `Runtime`, a `Persistent<Function>` created in
+The locked realm gate passes with `rquickjs`, `rquickjs-core`, and `rquickjs-sys` 0.15.0, whose
+vendored QuickJS reports version 0.18.0. Within one `Runtime`, a `Persistent<Function>` created in
 one full `Context` restores and can be invoked while an agent `Context` is active, but resolves
 `globalThis` from its defining skill context. A promise returned by that function remains pending
 until the runtime executes its queued continuation, then settles with the defining context's
@@ -596,6 +596,21 @@ sparse arrays, unsupported nested values, and oversized encodings are rejected. 
 establish the source-level operations required by the future loader. They do not make QuickJS
 contexts a native security boundary, and they do not authorize arbitrary exception text on any
 production result, wire, diagnostic, or log surface.
+
+Engine upgrade to `rquickjs` 0.15.0 (quickjs-ng 0.18.0, RUSTSEC-2026-0709; mini-agent-92r74)
+changed four engine behaviors that the worker adapts to without weakening any invariant. All
+resource limits (64 MiB heap, 512 KiB stack, interrupt deadline, bounded job draining) and the
+absent-global/realm allow-lists are unchanged, and no new global is exposed. (1) `InternalError`
+(out of memory, interrupted, and rquickjs `Error::Unknown` from host callbacks) is now uncatchable by
+script `try/catch`, so a script can no longer swallow an OOM or a refused host call and continue;
+the failure surfaces to the host, and `LoadedArtifact::drop` releases the settlement state that
+the skipped wrapper cleanup would have abandoned. (2) A thrown host `Error` gets an own `message`
+(`worker::new_error_exception`) because `Error.prototype` is frozen in the skill realm and quickjs-ng
+no longer creates an own `message`. (3) `stack` is an `Error.prototype` accessor; the exception
+inspector reads it only through the accessor captured before model code runs. (4) Reported error
+columns can differ from earlier engine versions (for example `new X()` is located at `X`).
+`Ctx::drain_jobs` is unbounded, so the job budget is enforced by the single-step
+`memory::Runtime::execute_pending_job`.
 
 `src/extras/js/realm.rs` is the worker-owned implementation point for this contract. Before stored
 source is evaluated it validates the full identity-v2 artifact and ABI, rejects invalid or

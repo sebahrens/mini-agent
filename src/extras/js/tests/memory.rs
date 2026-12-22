@@ -80,12 +80,15 @@ fn runtime_keeps_failure_across_unwinding_contexts_and_caught_exceptions() {
     let runtime = Runtime::new().unwrap();
     let context = Context::full(&runtime).unwrap();
     context.with(|ctx| {
-        // No interrupt is installed here: prove the allocation record survives a caught native
-        // exception even when evaluation itself succeeds and no large allocation remains live.
-        assert!(
-            ctx.eval::<bool, _>("try { new ArrayBuffer(128 * 1024 * 1024); } catch (_) {} true")
-                .unwrap()
-        );
+        // No interrupt is installed here: prove the allocation record survives the native
+        // exception once the host has taken it and no large allocation remains live. quickjs-ng
+        // (rquickjs 0.15) marks InternalError "out of memory" as uncatchable, so the script's own
+        // try/catch no longer swallows it and the failure surfaces to the host instead.
+        assert!(matches!(
+            ctx.eval::<bool, _>("try { new ArrayBuffer(128 * 1024 * 1024); } catch (_) {} true"),
+            Err(Error::Exception)
+        ));
+        assert!(ctx.catch().is_object());
         assert!(allocation_failed(&ctx));
         assert!(ensure_healthy(&ctx).is_err());
     });

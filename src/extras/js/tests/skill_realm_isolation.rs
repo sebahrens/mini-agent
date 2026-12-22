@@ -42,8 +42,12 @@ fn skill_effect_dispatch_rejects_caught_oom_before_the_next_interrupt() {
             content: "ok".into(),
         })
     });
-    load_artifact_with_capabilities(&runtime, &model, &skill, capabilities.clone()).unwrap();
-    for (ordinal, exhaust) in [(1, false), (2, true)] {
+    // quickjs-ng makes the out-of-memory InternalError uncatchable, so the wrapper's own
+    // abandonSettlement cleanup no longer runs; the loaded artifact must outlive the calls so its
+    // Drop releases the Rust-held settlement resolvers before the runtime is freed.
+    let _loaded =
+        load_artifact_with_capabilities(&runtime, &model, &skill, capabilities.clone()).unwrap();
+    for (ordinal, exhaust) in [(1, false), (2, true), (3, false)] {
         let handle = capabilities
             .prepare(
                 InvocationAuthorization::new(
@@ -60,7 +64,9 @@ fn skill_effect_dispatch_rejects_caught_oom_before_the_next_interrupt() {
             // No interrupt handler: exercise the effect boundary independently of polling.
             let result: rquickjs::Result<Value> =
                 call_export_with_capability(&ctx, "read", &capabilities, handle, (exhaust,));
-            if exhaust {
+            // Ordinal 2 exhausts memory (uncatchable now); ordinal 3 then proves the sticky
+            // allocation failure still refuses the effect at the dispatch boundary.
+            if exhaust || ordinal == 3 {
                 assert!(result.is_err());
                 let _ = ctx.catch();
             } else {
@@ -325,8 +331,8 @@ fn skill_promise_settles_while_runtime_jobs_are_drained_from_the_agent_step() {
 
     assert!(runtime.is_job_pending(), "continuation must enqueue a job");
     assert!(
-        matches!(runtime.execute_pending_job(), Ok(true)),
-        "the agent step must execute at least one runtime job"
+        agent_context.with(|ctx| ctx.drain_jobs()).is_ok(),
+        "the agent step must execute the queued runtime jobs"
     );
 
     agent_context.with(|ctx| {
@@ -700,9 +706,7 @@ fn overlapping_promises_keep_their_explicit_invocation_and_grant_identity() {
             .unwrap();
         Persistent::save(&ctx, promise)
     });
-    while runtime.is_job_pending() {
-        runtime.execute_pending_job().unwrap();
-    }
+    model.with(|ctx| ctx.drain_jobs().unwrap());
     model.with(|ctx| {
         let promise = promise.restore(&ctx).unwrap();
         assert_eq!(promise.state(), PromiseState::Resolved);
@@ -769,13 +773,19 @@ fn unbound_same_export_call_cannot_steal_a_later_invocation_handle() {
             .unwrap(),
         )
         .unwrap();
-    load_artifact_with_capabilities(&runtime, &model, &skill, capabilities.clone()).unwrap();
+    // Kept alive so its Drop releases settlement state an uncatchable failure skipped.
+    let _loaded =
+        load_artifact_with_capabilities(&runtime, &model, &skill, capabilities.clone()).unwrap();
 
     model.with(|ctx| {
-        assert!(
-            ctx.eval::<bool, _>("try { readExact('attacker'); false } catch (_) { true }",)
-                .unwrap()
-        );
+        // The unbound call is refused with a host InternalError, which quickjs-ng (rquickjs 0.15)
+        // makes uncatchable: the script's try/catch cannot swallow it, so the evaluation itself
+        // fails instead of returning `true`. It still must not dispatch any effect.
+        assert!(matches!(
+            ctx.eval::<bool, _>("try { readExact('attacker'); false } catch (_) { true }",),
+            Err(rquickjs::Error::Exception)
+        ));
+        let _ = ctx.catch();
     });
     assert!(effects.lock().unwrap().is_empty());
 
@@ -843,9 +853,7 @@ fn async_wrapper_returns_only_a_model_realm_promise_across_private_poisoning() {
         );
         Persistent::save(&ctx, promise)
     });
-    while runtime.is_job_pending() {
-        runtime.execute_pending_job().unwrap();
-    }
+    model.with(|ctx| ctx.drain_jobs().unwrap());
     model.with(|ctx| {
         let promise = promise.restore(&ctx).unwrap();
         assert_eq!(promise.state(), PromiseState::Resolved);
@@ -906,9 +914,7 @@ fn synchronous_throw_and_promise_rejection_revoke_the_invocation() {
             call_export_with_capability(&ctx, "failAsync", &capabilities, handles[1], ()).unwrap();
         Persistent::save(&ctx, promise)
     });
-    while runtime.is_job_pending() {
-        runtime.execute_pending_job().unwrap();
-    }
+    model.with(|ctx| ctx.drain_jobs().unwrap());
     model.with(|ctx| {
         let promise = promise.restore(&ctx).unwrap();
         assert_eq!(promise.state(), PromiseState::Rejected);
@@ -961,9 +967,7 @@ fn method_retained_across_promise_settlement_cannot_dispatch() {
         call_export_with_capability::<_, Promise>(&ctx, "capture", &capabilities, handles[0], ())
             .unwrap();
     });
-    while runtime.is_job_pending() {
-        runtime.execute_pending_job().unwrap();
-    }
+    model.with(|ctx| ctx.drain_jobs().unwrap());
     assert_eq!(capabilities.active_count(), 0);
     model.with(|ctx| {
         assert_eq!(
@@ -1487,9 +1491,7 @@ fn a_denied_skill_effect_reaches_the_script_as_the_direct_call_error() {
         )
         .unwrap();
     });
-    while runtime.is_job_pending() {
-        runtime.execute_pending_job().unwrap();
-    }
+    model.with(|ctx| ctx.drain_jobs().unwrap());
     assert_eq!(
         model.with(|ctx| ctx.eval::<String, _>("settled")).unwrap(),
         format!("true|{expected}|denied")

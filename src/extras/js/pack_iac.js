@@ -636,10 +636,20 @@
       if (found.length < SECRET_COLLECT_LIMIT) found.push({ pos, end: pos + value.length, rule, preview: secretPreview(value) });
     };
     // Token rules over words; JWTs over dot-separated runs.
-    const words = /[A-Za-z0-9_.-]{20,}/g;
+    // The upper bound keeps the engine's greedy-loop backtrack stack small: an unbounded `{20,}`
+    // costs memory proportional to the run length and exhausts the heap on multi-megabyte
+    // words. A run longer than SECRET_MAX_WORD is matched as a SECRET_MAX_WORD + 1 chunk, then
+    // skipped whole by `wordRest`, which is the documented "words over 16384 are skipped".
+    const words = /[A-Za-z0-9_.-]{20,16385}/g;
+    const wordRest = /[A-Za-z0-9_.-]*/y;
     for (let m = words.exec(text); m !== null; m = words.exec(text)) {
       const token = m[0];
-      if (token.length > SECRET_MAX_WORD) continue;
+      if (token.length > SECRET_MAX_WORD) {
+        wordRest.lastIndex = words.lastIndex;
+        wordRest.exec(text);
+        words.lastIndex = wordRest.lastIndex;
+        continue;
+      }
       let offset = 0;
       const parts = token.split(".");
       for (const part of parts) {

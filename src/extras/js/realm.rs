@@ -12,8 +12,7 @@ use rquickjs::function::{Args, Rest};
 use rquickjs::function::IntoArgs;
 use rquickjs::object::Property;
 use rquickjs::{
-    Context, Ctx, Exception, FromJs, Function, Module, Object, Persistent, Runtime, Value,
-    WriteOptions, qjs,
+    Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value, WriteOptions, qjs,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -1409,7 +1408,8 @@ pub(super) fn skill_effect_exception(
         | CapabilityError::InvalidAttribution
         | CapabilityError::InvalidManifest(_) => "capability_denied",
     };
-    let Ok(exception) = Exception::from_message(ctx.clone(), &format!("{method}: {code}")) else {
+    let Ok(exception) = super::worker::new_error_exception(ctx, &format!("{method}: {code}"))
+    else {
         return rquickjs::Error::Unknown;
     };
     if exception.as_object().prop("code", code).is_err() {

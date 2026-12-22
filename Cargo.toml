@@ -177,7 +177,7 @@ blocking = { version = "1", optional = true }
 native-tls = { version = "0.2", optional = true }
 tokio-native-tls = { version = "0.3", optional = true }
 lsp-types = { version = "0.97", optional = true }
-rquickjs = { version = "0.12", default-features = false, features = ["std"], optional = true }
+rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
 url = { version = "2", optional = true }
 zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 # Downscales oversized image reads and attachments (multimodal); the same

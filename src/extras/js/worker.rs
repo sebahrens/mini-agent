@@ -1535,13 +1535,41 @@ fn effect_error_message(
     (message, code)
 }
 
+/// A fresh `Error` carrying `message` as an own, non-enumerable data property.
+///
+/// `Exception::from_message` assigns `message` through the prototype chain. quickjs-ng creates
+/// the error without an own `message`, so inside a hardened skill realm (frozen
+/// `Error.prototype`) that assignment would be refused. Defining the own property works in
+/// every realm and matches the shape of a script-created error.
+#[allow(unsafe_code)]
+pub(super) fn new_error_exception<'js>(
+    ctx: &Ctx<'js>,
+    message: &str,
+) -> rquickjs::Result<Exception<'js>> {
+    // SAFETY: `JS_NewError` returns an owned value of this context, or the exception marker.
+    let raw = unsafe { rquickjs::qjs::JS_NewError(ctx.as_raw().as_ptr()) };
+    if unsafe { rquickjs::qjs::JS_IsException(raw) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: ownership of `raw` transfers to the `Value`, which releases it on drop.
+    let value = unsafe { Value::from_raw(ctx.clone(), raw) };
+    let object = value.into_object().ok_or(rquickjs::Error::Unknown)?;
+    object.prop(
+        "message",
+        rquickjs::object::Property::from(message)
+            .writable()
+            .configurable(),
+    )?;
+    Exception::from_object(object).ok_or(rquickjs::Error::Unknown)
+}
+
 fn throw_effect_exception(
     ctx: &Ctx<'_>,
     message: &str,
     code: &'static str,
     index: Option<u32>,
 ) -> rquickjs::Error {
-    let Ok(exception) = Exception::from_message(ctx.clone(), message) else {
+    let Ok(exception) = new_error_exception(ctx, message) else {
         return rquickjs::Error::Unknown;
     };
     if exception.as_object().prop("code", code).is_err() {
@@ -1585,8 +1613,17 @@ mod effect_error_tests {
         context.with(|ctx| {
             assert_eq!(ctx.eval::<String, _>("read_file('before')").unwrap(), "ok");
             // Deliberately no interrupt handler: the dispatch boundary must independently refuse
-            // an effect during the instructions between allocation failure and the next poll.
-            assert!(ctx.eval::<bool, _>("try { new ArrayBuffer(128 * 1024 * 1024); } catch (_) {} try { read_file('after'); } catch (_) {} true").unwrap());
+            // an effect once an allocation has failed, without waiting for the next poll.
+            // quickjs-ng (rquickjs 0.15) makes the out-of-memory InternalError uncatchable, so a
+            // script's own try/catch can no longer swallow it and run on; the host takes the
+            // exception instead and the same context is then asked for an effect.
+            assert!(matches!(
+                ctx.eval::<bool, _>("try { new ArrayBuffer(128 * 1024 * 1024); } catch (_) {} try { read_file('after'); } catch (_) {} true"),
+                Err(rquickjs::Error::Exception)
+            ));
+            assert!(ctx.catch().is_object());
+            assert!(ctx.eval::<String, _>("read_file('after')").is_err());
+            let _ = ctx.catch();
         });
         assert_eq!(calls.get(), 1);
         assert!(runtime.allocation_failed());
@@ -2018,11 +2055,30 @@ const EXCEPTION_INSPECTOR_SOURCE: &str = r#"
     const maxStackCharacters = 16384;
     const maxMessageCharacters = 1024;
     const slice = uncurryThis(String.prototype.slice);
+    // quickjs-ng keeps an Error's stack in its internal slot and exposes it through this
+    // Error.prototype accessor. Capture the pristine engine getter before any model code runs.
+    const stackDescriptor = getOwnPropertyDescriptor(Error.prototype, "stack");
+    const stackGetter =
+        stackDescriptor && typeof stackDescriptor.get === "function"
+            ? uncurryThis(stackDescriptor.get)
+            : undefined;
 
     function ownData(object, key) {
         const descriptor = getOwnPropertyDescriptor(object, key);
         if (!descriptor || !("value" in descriptor)) return undefined;
         return descriptor.value;
+    }
+
+    // An own data property is used as-is. Only when the value has no own `stack` at all is the
+    // engine's internal stack read, through the captured getter and never a user-defined one.
+    function errorStack(error) {
+        if (getOwnPropertyDescriptor(error, "stack")) return ownData(error, "stack");
+        if (stackGetter === undefined) return undefined;
+        try {
+            return stackGetter(error);
+        } catch (_) {
+            return undefined;
+        }
     }
 
     function decimal(text, start, end) {
@@ -2084,7 +2140,7 @@ const EXCEPTION_INSPECTOR_SOURCE: &str = r#"
         const message = ownData(value, "message");
         const stackLimit =
             kind === 3 && message === "Maximum call stack size exceeded";
-        const location = modelLocation(ownData(value, "stack"));
+        const location = modelLocation(errorStack(value));
         const text = typeof message === "string" ? slice(message, 0, maxMessageCharacters) : "";
         return [kind, stackLimit, location[0], location[1], text];
     };
@@ -4304,32 +4360,31 @@ fn drain_jobs(
                 Ok(())
             };
         }
-        match runtime.execute_pending_job() {
+        let step = runtime.execute_pending_job(|ctx| {
+            let allocation_failed = runtime.allocation_failed();
+            if interrupted.load(Ordering::Relaxed) || deadline_passed(deadline) {
+                let _ = ctx.catch();
+                ClosedFailure::timeout(DiagnosticStage::JobDrain, role)
+            } else if allocation_failed {
+                let _ = ctx.catch();
+                ClosedFailure::out_of_memory(DiagnosticStage::JobDrain, role)
+            } else {
+                let thrown = ctx.catch();
+                classify_thrown_exception(
+                    ctx,
+                    thrown,
+                    deadline,
+                    interrupted,
+                    DiagnosticStage::JobDrain,
+                    role,
+                    exception_diagnostics,
+                )
+            }
+        });
+        match step {
             Ok(true) => *remaining_jobs -= 1,
             Ok(false) => return Ok(()),
-            Err(exception) => {
-                let allocation_failed = runtime.allocation_failed();
-                return Err(exception.0.with(|ctx| {
-                    if interrupted.load(Ordering::Relaxed) || deadline_passed(deadline) {
-                        let _ = ctx.catch();
-                        ClosedFailure::timeout(DiagnosticStage::JobDrain, role)
-                    } else if allocation_failed {
-                        let _ = ctx.catch();
-                        ClosedFailure::out_of_memory(DiagnosticStage::JobDrain, role)
-                    } else {
-                        let thrown = ctx.catch();
-                        classify_thrown_exception(
-                            &ctx,
-                            thrown,
-                            deadline,
-                            interrupted,
-                            DiagnosticStage::JobDrain,
-                            role,
-                            exception_diagnostics,
-                        )
-                    }
-                }));
-            }
+            Err(failure) => return Err(failure),
         }
     }
 }
