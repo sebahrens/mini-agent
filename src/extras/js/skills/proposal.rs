@@ -522,6 +522,7 @@ fn js_string(
 ) -> Result<String, ProposalError> {
     let value = value
         .to_cstring()
+        .and_then(|value| value.validate())
         .map_err(|_| ProposalError::InvalidField {
             field,
             reason: "must be valid UTF-8",

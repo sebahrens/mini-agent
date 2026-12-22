@@ -1172,7 +1172,7 @@ def validate_file_fragments(root: Path, binary: str) -> list[str]:
             "QuickJS (https://github.com/quickjs-ng/quickjs)",
             "Copyright (c) 2017-2026 Fabrice Bellard",
             "Copyright (c) 2017-2024 Charlie Gordon",
-            "rquickjs 0.12.2 (https://github.com/DelSkayn/rquickjs)",
+            "rquickjs 0.15.0 (https://github.com/DelSkayn/rquickjs)",
             "Copyright (c) 2020 Mees Delzenne",
         ),
         "editors/vscode/THIRD_PARTY_LICENSES.md": (
@@ -1180,7 +1180,7 @@ def validate_file_fragments(root: Path, binary: str) -> list[str]:
             "## MIT License (AJV)",
             "It is not the complete notice for that\nexecutable",
             "`bin/<target>/THIRD_PARTY_LICENSES`",
-            "QuickJS (the quickjs-ng engine vendored by the `rquickjs-sys` 0.12.2 crate)",
+            "QuickJS (the quickjs-ng engine vendored by the `rquickjs-sys` 0.15.0 crate)",
         ),
         "editors/vscode/scripts/verify-vsix.mjs": (
             "`extension/bin/${target}/THIRD_PARTY_LICENSES`",

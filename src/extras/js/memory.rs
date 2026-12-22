@@ -38,6 +38,8 @@ pub(crate) fn ensure_healthy(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 /// this allocator, hiding the failure. The allocator itself enforces the complete heap budget.
 pub(crate) struct Runtime {
     inner: rquickjs::Runtime,
+    /// Holds the runtime lock while a single job runs; it never evaluates user code.
+    base: Context,
     failure: AllocationFailure,
 }
 
@@ -50,11 +52,44 @@ impl Runtime {
             failure: failure.clone(),
         })?;
         // Userdata belongs to the runtime and is shared by every later private/model context.
-        Context::base(&inner)?.with(|ctx| {
+        let base = Context::base(&inner)?;
+        base.with(|ctx| {
             ctx.store_userdata(failure.clone())
                 .map_err(|_| Error::Unknown)
         })?;
-        Ok(Self { inner, failure })
+        Ok(Self {
+            inner,
+            base,
+            failure,
+        })
+    }
+
+    /// Executes exactly one pending job, counting it against the caller's job budget.
+    ///
+    /// rquickjs 0.15 only exposes an unbounded `Ctx::drain_jobs`, so the single-step primitive
+    /// calls QuickJS directly. QuickJS keeps a failing job's exception in one runtime-wide slot,
+    /// so `on_error` receives a context of the same runtime and must take the exception
+    /// immediately (`ctx.catch()`), before any further job can overwrite it.
+    pub(crate) fn execute_pending_job<R>(
+        &self,
+        on_error: impl FnOnce(&Ctx<'_>) -> R,
+    ) -> Result<bool, R> {
+        self.base.with(|ctx| {
+            let mut failing = ptr::null_mut();
+            // SAFETY: `with` holds the runtime lock and the pointer comes from a live context of
+            // this runtime; `failing` is only written by QuickJS and never dereferenced here.
+            let status = unsafe {
+                rquickjs::qjs::JS_ExecutePendingJob(
+                    rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
+                    &mut failing,
+                )
+            };
+            match status {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(on_error(&ctx)),
+            }
+        })
     }
 
     pub(crate) fn allocation_failed(&self) -> bool {

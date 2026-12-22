@@ -748,7 +748,8 @@ async fn test_exception_keeps_arbitrary_message_out_of_diagnostics() {
 
     assert_eq!(
         result,
-        "JS exception at 1:10 (stage: evaluation; script: model)"
+        // quickjs-ng records `new Error()` at its callee, one column after the old position.
+        "JS exception at 1:11 (stage: evaluation; script: model)"
     );
 }
 

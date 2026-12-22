@@ -801,7 +801,8 @@ fn worker_runtime_model_scripts_support_top_level_await_and_remain_strict() {
         JsErrorCode::Exception,
         DiagnosticClass::Exception,
         JsExceptionClass::TypeError,
-        Some((1, 19)),
+        // quickjs-ng records `new TypeError()` at the callee, one column after the old position.
+        Some((1, 20)),
     );
     assert!(
         !serde_json::to_string(&results[3])
@@ -849,7 +850,8 @@ fn worker_runtime_rejects_module_loading_and_recovers() {
         JsErrorCode::Syntax,
         DiagnosticClass::Syntax,
         JsExceptionClass::SyntaxError,
-        Some((1, 1)),
+        // quickjs-ng reports the offending `value` binding (column 8) rather than column 1.
+        Some((1, 8)),
     );
     for index in [1, 3, 5] {
         assert_eq!(results[index].outcome, StepOutcome::Value("42".into()));
@@ -896,7 +898,9 @@ fn worker_runtime_classifies_and_redacts_exceptions_then_recovers() {
         JsErrorCode::Syntax,
         DiagnosticClass::Syntax,
         JsExceptionClass::SyntaxError,
-        Some((1, 9)),
+        // quickjs-ng (rquickjs 0.15) reports the end-of-input token where a parameter was
+        // expected (column 45 of 44 characters) instead of column 9.
+        Some((1, 45)),
     );
     for (index, location) in [(2, (1, 1)), (4, (1, 1))] {
         assert_closed_exception(
@@ -912,7 +916,8 @@ fn worker_runtime_classifies_and_redacts_exceptions_then_recovers() {
         JsErrorCode::Exception,
         DiagnosticClass::Exception,
         JsExceptionClass::Other,
-        Some((1, 10)),
+        // quickjs-ng records `new X()` at the callee `X`, one column after the old position.
+        Some((1, 11)),
     );
     assert_closed_exception(
         &results[8],
@@ -933,21 +938,24 @@ fn worker_runtime_classifies_and_redacts_exceptions_then_recovers() {
         JsErrorCode::Syntax,
         DiagnosticClass::Syntax,
         JsExceptionClass::SyntaxError,
-        Some((1, 22)),
+        // `new Error()` is located at its callee, one column after the old position.
+        Some((1, 23)),
     );
     assert_closed_exception(
         &results[14],
         JsErrorCode::StackLimit,
         DiagnosticClass::ResourceLimit,
         JsExceptionClass::RangeError,
-        Some((1, 22)),
+        // `new Error()` is located at its callee, one column after the old position.
+        Some((1, 23)),
     );
     assert_closed_exception(
         &results[16],
         JsErrorCode::Exception,
         DiagnosticClass::Exception,
         JsExceptionClass::InternalError,
-        Some((1, 22)),
+        // `new Error()` is located at its callee, one column after the old position.
+        Some((1, 23)),
     );
     assert_closed_exception(
         &results[18],
@@ -999,7 +1007,8 @@ fn worker_runtime_reports_only_valid_model_exception_locations() {
         JsErrorCode::Exception,
         DiagnosticClass::Exception,
         JsExceptionClass::TypeError,
-        Some((1, 19)),
+        // quickjs-ng records `new TypeError()` at the callee, one column after the old position.
+        Some((1, 20)),
     );
     assert_closed_exception(
         &results[3],

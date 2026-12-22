@@ -29,7 +29,7 @@ they are not ordinary Rust crates.
 
 QuickJS (https://github.com/quickjs-ng/quickjs), the JavaScript engine, is
 compiled into builds with the `js` feature (the default build) from the C
-sources vendored by the rquickjs-sys 0.12.2 crate (QuickJS-ng 0.15.1). It is
+sources vendored by the rquickjs-sys 0.15.0 crate (QuickJS-ng 0.18.0). It is
 distributed under the MIT License:
 
 The MIT License (MIT)
@@ -57,7 +57,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-rquickjs 0.12.2 (https://github.com/DelSkayn/rquickjs), including the
+rquickjs 0.15.0 (https://github.com/DelSkayn/rquickjs), including the
 rquickjs-core and rquickjs-sys crates, provides the Rust bindings to QuickJS.
 It is distributed under the MIT License:
 
