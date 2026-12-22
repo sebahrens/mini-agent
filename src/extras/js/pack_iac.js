@@ -4,7 +4,7 @@
 //@ hcl_blocks | hcl_blocks(text) | list the blocks of Terraform/HCL text as [{type, labels, attrs, blocks, line, end}] | Reads .tf text without evaluating anything. line and end are the 1-based first and last line (the closing brace); blocks holds nested blocks of the same shape. attrs maps each attribute name to {raw, kind, value?, line}: raw is the expression source text; kind is string, number, bool, null (value decoded), heredoc (value set unless it interpolates), template (a string with interpolation) or expr (anything else, no value). Handles comments (# // /* */), heredocs (<<EOT, <<-EOT), nested braces and interpolation in strings. Top-level attributes (.tfvars) come back as one block of type (top-level). Anything it cannot tokenise (unterminated string, heredoc or comment, unbalanced brackets, a single-quoted string, a duplicate attribute, nesting past 64 blocks) throws SyntaxError with the line; text over 1 MiB throws RangeError. Example: hcl_blocks('resource "aws_s3_bucket" "b" {\n  acl = "private"\n}')[0].attrs.acl.value === 'private'
 //@ cidr | cidr(spec, other?) | describe an IPv4 or IPv6 CIDR (BigInt exact), optionally compared with a second one | spec is 'a.b.c.d/n', 'x::y/n' or a bare address (a single host). Returns {version, address, prefix, cidr (normalised network/prefix), network, broadcast (the last address, also for IPv6), size, netmask (IPv4 only)}; size is a number, or a decimal string above 2^53. With other, adds overlaps, contains (spec holds all of other) and within (other holds all of spec), all false across IP versions. Host bits are allowed (10.0.0.5/24 has network 10.0.0.0); IPv6 prints in compressed lower-case form. Strict input: IPv4 octets without leading zeros, no whitespace or zone ids; anything else throws SyntaxError. Example: cidr('10.0.0.0/22', '10.0.2.0/24').contains === true
 //@ ip_in | ip_in(cidr, ip) | true if every address of ip (an address or a CIDR) lies inside cidr | Same parsing and strictness as cidr; an IPv4 address is never inside an IPv6 CIDR (so ::ffff:1.2.3.4 is not in 1.2.3.0/24). Example: ip_in('192.168.0.0/16', '192.168.7.9') === true
-//@ scan_secrets | scan_secrets(text) | report likely secrets in text as [{rule, line, preview}], never the value itself | Report only: preview is the first min(4, length/3) characters of the match plus its length ('AKIA... (20 chars)'), so output is safe to print or log. Rules: aws_access_key_id, github_token, github_fine_grained_token, gitlab_token, slack_token, google_api_key, stripe_secret_key, npm_token, anthropic_api_key, openai_api_key, pypi_token, jwt, pem_private_key (header line), url_credentials (user:pass@host), generic_secret_assignment (password, secret, token, api_key, access_key, private_key = a value of 8 or more characters; placeholders such as ${X}, var.x, <x>, xxxx and http URLs are skipped). Sorted by position, at most 1000 findings (then a truncated entry); words over 16384 characters are skipped; text over 4 MiB throws RangeError. A heuristic aid, not proof of absence. Example: scan_secrets('k=AKIAABCDEFGHIJKLMNOP')[0].rule === 'aws_access_key_id'
+//@ scan_secrets | scan_secrets(text) | report likely secrets in text as [{rule, line, preview}], never the value itself | Report only: preview is the first min(4, length/3) characters of the match plus its length ('AKIA... (20 chars)'), so output is safe to print or log. Rules: aws_access_key_id, github_token, github_fine_grained_token, gitlab_token, slack_token, google_api_key, stripe_secret_key, npm_token, anthropic_api_key, openai_api_key, pypi_token, jwt, pem_private_key (header line), url_credentials (user:pass@host), generic_secret_assignment (password, secret, token, api_key, access_key, private_key = a value of 8 or more characters; placeholders such as ${X}, var.x, <x>, xxxx and http URLs are skipped). Sorted by position, at most 1000 findings (then a truncated entry); words over 16384 characters are skipped; an assigned value over 16384 characters is still reported (full length, placeholder test on its first 16385 characters); text over 4 MiB throws RangeError. A heuristic aid, not proof of absence. Example: scan_secrets('k=AKIAABCDEFGHIJKLMNOP')[0].rule === 'aws_access_key_id'
 (function (g) {
   const define = (name, value) =>
     Object.defineProperty(g, name, { value, writable: true, configurable: true, enumerable: false });
@@ -620,12 +620,14 @@
     ["pypi_token", /^pypi-[A-Za-z0-9_-]{50,}$/],
   ];
   const SECRET_ASSIGN =
-    /(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)[A-Za-z0-9_-]{0,32}["']?[ \t]*[:=][ \t]*["']?([^\s"'#,;]{8,})/gi;
+    /(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)[A-Za-z0-9_-]{0,32}["']?[ \t]*[:=][ \t]*["']?([^\s"'#,;]{8,16385})/gi;
+  // Skips the rest of an over-long value, like `wordRest` for words.
+  const SECRET_VALUE_REST = /[^\s"'#,;]*/y;
   const SECRET_PLACEHOLDER =
     /^(?:[$({<%]|(?:var|local|data|module|env|secrets?|process|os|vault|config|settings)\.|https?:\/\/|(?:x+|\*+|\.+|-+|_+|your[_-].*|example.*|placeholder.*|redacted.*|changeme.*|todo.*)$)/i;
-  const secretPreview = (value) => {
-    const shown = Math.min(4, Math.floor(value.length / 3));
-    return value.slice(0, shown) + "... (" + value.length + " chars)";
+  const secretPreview = (value, length = value.length) => {
+    const shown = Math.min(4, Math.floor(length / 3));
+    return value.slice(0, shown) + "... (" + length + " chars)";
   };
 
   define("scan_secrets", function scan_secrets(text) {
@@ -711,13 +713,26 @@
     const added = [];
     SECRET_ASSIGN.lastIndex = 0;
     for (let m = SECRET_ASSIGN.exec(text); m !== null; m = SECRET_ASSIGN.exec(text)) {
-      const value = m[1];
+      let value = m[1];
+      let total = value.length;
+      let whole = value;
+      if (value.length > SECRET_MAX_WORD) {
+        // Over-long value: the match was cut at the bound. Resume scanning after the run (no
+        // rescan), but still judge and report the whole run, as an unbounded match would.
+        SECRET_VALUE_REST.lastIndex = SECRET_ASSIGN.lastIndex;
+        SECRET_VALUE_REST.exec(text);
+        total += SECRET_VALUE_REST.lastIndex - SECRET_ASSIGN.lastIndex;
+        whole = text.slice(m.index + m[0].length - value.length, m.index + m[0].length - value.length + total);
+        SECRET_ASSIGN.lastIndex = SECRET_VALUE_REST.lastIndex;
+      }
       const pos = m.index + m[0].length - value.length;
-      if (SECRET_PLACEHOLDER.test(value) || value.includes("${") || /[([]/.test(value)) continue;
-      if (overlapsFound(pos, pos + value.length)) continue;
-      added.push([pos, value]);
+      if (SECRET_PLACEHOLDER.test(value) || whole.includes("${") || /[([]/.test(whole)) continue;
+      if (overlapsFound(pos, pos + total)) continue;
+      added.push([pos, total, value]);
     }
-    for (const [pos, value] of added) add(pos, value, "generic_secret_assignment");
+    for (const [pos, total, value] of added) {
+      if (found.length < SECRET_COLLECT_LIMIT) found.push({ pos, end: pos + total, rule: "generic_secret_assignment", preview: secretPreview(value, total) });
+    }
     found.sort((a, b) => a.pos - b.pos || (a.rule < b.rule ? -1 : 1));
     const out = [];
     let line = 1;
