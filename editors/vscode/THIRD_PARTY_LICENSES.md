@@ -15,10 +15,10 @@ extension and is the same inventory as in the matching release archive.
 
 The bundled native `mini-agent` executable additionally embeds:
 
-- QuickJS (the quickjs-ng engine vendored by the `rquickjs-sys` 0.12.2 crate),
+- QuickJS (the quickjs-ng engine vendored by the `rquickjs-sys` 0.15.0 crate),
   MIT, Copyright (c) 2017-2026 Fabrice Bellard, Copyright (c) 2017-2024 Charlie
   Gordon, Copyright (c) 2023-2026 Ben Noordhuis, Copyright (c) 2023-2026 Saúl
-  Ibarra Corretgé; source: <https://github.com/DelSkayn/rquickjs/tree/v0.12.2>.
+  Ibarra Corretgé; source: <https://github.com/DelSkayn/rquickjs/tree/v0.15.0>.
   Its license text is in `bin/<target>/THIRD_PARTY_LICENSES` under package
   `rquickjs-sys` (file `quickjs/LICENSE`), next to the `rquickjs` bindings' own
   MIT notice.
