@@ -15,6 +15,7 @@ Notable changes to mini-agent are documented in this file. The format follows
 ### Changed
 
 - JavaScript code can no longer catch an out-of-memory or interrupt error and continue. The run stops and reports the failure.
+- In JavaScript code, a regular expression such as `/\w+/` that matches a single run of more than about a million characters can now reach the 64 MiB memory limit. Use a bounded repeat such as `{1,16384}` for very long input. `scan_secrets` already does.
 - Column numbers in JavaScript error locations can differ slightly from earlier versions.
 - The bundled model list and prices are current as of 2026-12-22.
 

@@ -620,9 +620,19 @@
     ["pypi_token", /^pypi-[A-Za-z0-9_-]{50,}$/],
   ];
   const SECRET_ASSIGN =
-    /(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)[A-Za-z0-9_-]{0,32}["']?[ \t]*[:=][ \t]*["']?([^\s"'#,;]{8,16385})/gi;
-  // Skips the rest of an over-long value, like `wordRest` for words.
-  const SECRET_VALUE_REST = /[^\s"'#,;]*/y;
+    /(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)[A-Za-z0-9_-]{0,32}["']?[ \t]{0,1024}[:=][ \t]{0,1024}["']?([^\s"'#,;]{8,16385})/gi;
+  // Skip the rest of an over-long word or value in chunks: one greedy loop over the whole run
+  // would need engine memory proportional to its length.
+  const SECRET_WORD_REST = /[A-Za-z0-9_.-]{1,16384}/y;
+  const SECRET_VALUE_REST = /[^\s"'#,;]{1,16384}/y;
+  const skipRun = (chunk, text, from) => {
+    let end = from;
+    do {
+      chunk.lastIndex = end;
+      if (!chunk.test(text)) return end;
+      end = chunk.lastIndex;
+    } while (true);
+  };
   const SECRET_PLACEHOLDER =
     /^(?:[$({<%]|(?:var|local|data|module|env|secrets?|process|os|vault|config|settings)\.|https?:\/\/|(?:x+|\*+|\.+|-+|_+|your[_-].*|example.*|placeholder.*|redacted.*|changeme.*|todo.*)$)/i;
   const secretPreview = (value, length = value.length) => {
@@ -641,15 +651,12 @@
     // The upper bound keeps the engine's greedy-loop backtrack stack small: an unbounded `{20,}`
     // costs memory proportional to the run length and exhausts the heap on multi-megabyte
     // words. A run longer than SECRET_MAX_WORD is matched as a SECRET_MAX_WORD + 1 chunk, then
-    // skipped whole by `wordRest`, which is the documented "words over 16384 are skipped".
+    // skipped whole by `skipRun`, which is the documented "words over 16384 are skipped".
     const words = /[A-Za-z0-9_.-]{20,16385}/g;
-    const wordRest = /[A-Za-z0-9_.-]*/y;
     for (let m = words.exec(text); m !== null; m = words.exec(text)) {
       const token = m[0];
       if (token.length > SECRET_MAX_WORD) {
-        wordRest.lastIndex = words.lastIndex;
-        wordRest.exec(text);
-        words.lastIndex = wordRest.lastIndex;
+        words.lastIndex = skipRun(SECRET_WORD_REST, text, words.lastIndex);
         continue;
       }
       let offset = 0;
@@ -719,11 +726,10 @@
       if (value.length > SECRET_MAX_WORD) {
         // Over-long value: the match was cut at the bound. Resume scanning after the run (no
         // rescan), but still judge and report the whole run, as an unbounded match would.
-        SECRET_VALUE_REST.lastIndex = SECRET_ASSIGN.lastIndex;
-        SECRET_VALUE_REST.exec(text);
-        total += SECRET_VALUE_REST.lastIndex - SECRET_ASSIGN.lastIndex;
+        const end = skipRun(SECRET_VALUE_REST, text, SECRET_ASSIGN.lastIndex);
+        total += end - SECRET_ASSIGN.lastIndex;
         whole = text.slice(m.index + m[0].length - value.length, m.index + m[0].length - value.length + total);
-        SECRET_ASSIGN.lastIndex = SECRET_VALUE_REST.lastIndex;
+        SECRET_ASSIGN.lastIndex = end;
       }
       const pos = m.index + m[0].length - value.length;
       if (SECRET_PLACEHOLDER.test(value) || whole.includes("${") || /[([]/.test(whole)) continue;

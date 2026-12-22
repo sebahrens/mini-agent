@@ -427,13 +427,18 @@ async fn scan_secrets_is_bounded_on_adversarial_input() {
           () => scan_secrets('password=' + 'a'.repeat(2000000)),
           () => scan_secrets('password=' + 'a'.repeat(2000000) + '\n' + aws),
           () => scan_secrets('password=' + 'a'.repeat(16384) + '\npassword=' + 'b'.repeat(16385) + '\npassword=abcdefgh12'),
+          // At the 4 MiB text limit an unbounded greedy loop needs more than the whole heap on
+          // every platform; shorter runs only failed where the allocator could not grow in place.
+          () => scan_secrets('x'.repeat(4 * 1024 * 1024)),
+          () => scan_secrets('password=' + 'a'.repeat(4 * 1024 * 1024 - 9)),
+          () => scan_secrets('password' + ' '.repeat(4 * 1024 * 1024 - 9) + 'x'),
         ];
         const out = tries.map(f => { try { return f().length } catch (e) { return e.name } });
         out.join(',') + ':' + (Date.now() - t0 < 20000)"##;
     let tool = tool_for(ModelEffectProfile::Full);
     let started = std::time::Instant::now();
     let got = run(&tool, code).await;
-    assert_eq!(got, "0,0,0,0,1,0,1001,1001,0,0,0,0,0,0,1,2,3:true");
+    assert_eq!(got, "0,0,0,0,1,0,1001,1001,0,0,0,0,0,0,1,2,3,0,1,0:true");
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }
 
