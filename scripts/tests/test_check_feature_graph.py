@@ -59,9 +59,18 @@ class FeatureGraphTests(unittest.TestCase):
 
     def test_default44_includes_lsp_hooks_media_and_lite_recipe_remains_explicit(self) -> None:
         self.assertTrue({"lsp", "hooks", "multimodal"}.issubset(self.manifest["features"]["default"]))
-        release = (REPOSITORY_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        commands = re.findall(r"^\s*run: ((?:cargo|cross) build --locked --release --no-default-features --target \$\{\{ matrix.target \}\})$", release, re.MULTILINE)
-        self.assertEqual(3, len(commands), "all native/static/Windows lite recipes remain no-default only")
+        release = (REPOSITORY_ROOT / ".github" / "workflows" / "release-candidate.yml").read_text(encoding="utf-8")
+        # Lite is selected by one expression in each per-variant job (native,
+        # Intel cross-build, Windows) and by the explicit musl recipe.
+        selectors = re.findall(
+            r"^\s*FEATURE_FLAGS: \$\{\{ matrix\.variant == 'lite' && '--no-default-features' \|\| '' \}\}$",
+            release,
+            re.MULTILINE,
+        )
+        self.assertEqual(3, len(selectors), "native/Intel/Windows lite builds stay no-default only")
+        commands = re.findall(r"^\s*run: (cross build --locked --release --no-default-features --target \$\{\{ matrix.target \}\})$", release, re.MULTILINE)
+        self.assertEqual(1, len(commands), "static lite recipe remains no-default only")
+        self.assertNotIn("--all-features", release)
 
     def test_bedrock_and_vertex_are_default_features_owning_their_provider_crates(self) -> None:
         self.assertTrue({"bedrock", "vertex"}.issubset(self.manifest["features"]["default"]))

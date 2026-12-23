@@ -30,6 +30,8 @@ RELEASE_ACTION_PIN_ALLOWLIST: frozenset[str] = frozenset({
     # Same tagged source; nested remote action pin is checked by
     # scripts.tests.test_git_runtime_ci. No other local action is exempt.
     "./.github/actions/prepare-git-runtime",
+    # release.yml calls the reusable candidate workflow from the same commit.
+    "./.github/workflows/release-candidate.yml",
 })
 CANONICAL_GPL3_LICENSE_SHA256 = (
     "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
@@ -189,58 +191,23 @@ REMOVED_NIX_ENTRYPOINTS = (
     "nix/package/dev-shell.nix",
     "nix/package/zerostack.nix",
 )
-EXPECTED_RELEASE_ARCHIVES = (
-    "mini-agent-x86_64-unknown-linux-gnu.tar.gz",
-    "mini-agent-aarch64-unknown-linux-gnu.tar.gz",
-    "mini-agent-x86_64-apple-darwin.tar.gz",
-    "mini-agent-aarch64-apple-darwin.tar.gz",
-    "mini-agent-x86_64-unknown-linux-musl.tar.gz",
-    "mini-agent-aarch64-unknown-linux-musl.tar.gz",
-    "mini-agent-x86_64-pc-windows-msvc.tar.gz",
-    "mini-agent-aarch64-pc-windows-msvc.tar.gz",
-    "mini-agent-lite-x86_64-unknown-linux-gnu.tar.gz",
-    "mini-agent-lite-aarch64-unknown-linux-gnu.tar.gz",
-    "mini-agent-lite-x86_64-apple-darwin.tar.gz",
-    "mini-agent-lite-aarch64-apple-darwin.tar.gz",
-    "mini-agent-lite-x86_64-unknown-linux-musl.tar.gz",
-    "mini-agent-lite-aarch64-unknown-linux-musl.tar.gz",
-    "mini-agent-lite-x86_64-pc-windows-msvc.tar.gz",
-    "mini-agent-lite-aarch64-pc-windows-msvc.tar.gz",
-    "mini-agent-${GITHUB_REF_NAME}-source.tar.gz",
-)
 # The release workflow reads the version once from Cargo.toml in the
 # package-metadata job and every later job consumes that output; artifact
 # names must never carry a hard-coded version literal.
-RELEASE_VERSION_OUTPUT = "version: ${{ steps.version.outputs.version }}"
+RELEASE_VERSION_OUTPUT = "version: ${{ steps.identity.outputs.version }}"
 RELEASE_VERSION_EXPORT = 'echo "version=$version" >> "$GITHUB_OUTPUT"'
 RELEASE_VERSION_CONSUMER = (
     "RELEASE_VERSION: ${{ needs.package-metadata.outputs.version }}"
 )
 RELEASE_VERSION_CONSUMER_JOBS = (
     "archive-smoke",
+    "checksums",
     "vscode-vsix",
     "vscode-candidates",
-    "publish-release",
+    "windows-msi",
+    "assemble",
 )
 HARDCODED_RELEASE_VERSION = re.compile(r"mini-agent-v?\d+\.\d+\.\d+")
-EXPECTED_VSCODE_RELEASE_ARTIFACTS = (
-    "VSIX_SHA256SUMS",
-    "MSI_SHA256SUMS",
-    "mini-agent-windows-x64.msi",
-    "mini-agent-windows-arm64.msi",
-    "mini-agent-${RELEASE_VERSION}-linux-x64.vsix",
-    "mini-agent-${RELEASE_VERSION}-linux-arm64.vsix",
-    "mini-agent-${RELEASE_VERSION}-darwin-x64.vsix",
-    "mini-agent-${RELEASE_VERSION}-darwin-arm64.vsix",
-    "mini-agent-${RELEASE_VERSION}-win32-x64.vsix",
-    "mini-agent-${RELEASE_VERSION}-win32-arm64.vsix",
-    "mini-agent-${RELEASE_VERSION}-linux-x64.cdx.json",
-    "mini-agent-${RELEASE_VERSION}-linux-arm64.cdx.json",
-    "mini-agent-${RELEASE_VERSION}-darwin-x64.cdx.json",
-    "mini-agent-${RELEASE_VERSION}-darwin-arm64.cdx.json",
-    "mini-agent-${RELEASE_VERSION}-win32-x64.cdx.json",
-    "mini-agent-${RELEASE_VERSION}-win32-arm64.cdx.json",
-)
 # `just sync-version` writes this digest into every recipe when the version
 # changes; `just post-release` replaces it with the published artifact digests.
 RELEASE_DIGEST_PLACEHOLDER = "0" * 64
@@ -359,59 +326,93 @@ def canonical_binary(metadata: dict[str, Any], root: Path) -> tuple[str | None, 
     return binary, []
 
 
+CANDIDATE_WORKFLOW = ".github/workflows/release-candidate.yml"
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
+CANDIDATE_LOCAL_REFERENCE = "./.github/workflows/release-candidate.yml"
+FORBIDDEN_BINARY_PATHS = (
+    "target/${{ matrix.target }}/release/zerostack",
+    "zerostack-${{ matrix.target }}.tar.gz",
+    "zerostack-lite-${{ matrix.target }}.tar.gz",
+)
+RELEASE_SET_HELPER = "python3 scripts/release_artifacts.py"
+INTEL_RUNNER = "macos-15-intel"
+# release.yml's gates, as exact expressions. The truth table is tested.
+PROMOTED = "(needs.promote.result == 'success' && needs.promote.outputs.promoted == 'true')"
+CANDIDATE_BUILT = "needs.candidate.result == 'success'"
+RELEASE_CANDIDATE_CONDITION = (
+    "${{ !cancelled() && needs.verify-tag.result == 'success' "
+    "&& needs.promote.outputs.promoted != 'true' }}"
+)
+RELEASE_VERIFY_CI_CONDITION = (
+    "${{ !cancelled() && needs.verify-tag.result == 'success' "
+    f"&& ({PROMOTED} || {CANDIDATE_BUILT}) }}}}"
+)
+RELEASE_PUBLISH_CONDITION = (
+    "${{ !cancelled() && needs.verify-tag.result == 'success' "
+    "&& needs.verify-ci.result == 'success' "
+    f"&& ({PROMOTED} || {CANDIDATE_BUILT}) }}}}"
+)
+
+
+def _triggers(document: Any) -> Any:
+    # Psych reads the bare key `on` as the boolean true.
+    if not isinstance(document, dict):
+        return None
+    return document.get("true", document.get("on"))
+
+
 def validate_workflow(text: str, binary: str) -> list[str]:
+    """Validate release-candidate.yml: every build, smoke, VSIX, MSI and the assembled set."""
     errors: list[str] = []
-    if not re.search(
-        r'^on:\n  push:\n    tags:\n      - ["\']v\*["\']$',
-        text,
-        re.MULTILINE,
+    name = CANDIDATE_WORKFLOW
+    try:
+        document = parse_yaml_document(text)
+    except (FileNotFoundError, json.JSONDecodeError, ValueError):
+        document = None
+    triggers = _triggers(document)
+    if (
+        not isinstance(triggers, dict)
+        or set(triggers) != {"workflow_dispatch", "workflow_call"}
+        or triggers.get("workflow_dispatch") is not None
     ):
         errors.append(
-            ".github/workflows/release.yml must trigger on v* tag pushes"
+            f"{name} must trigger only on workflow_dispatch (without inputs) and workflow_call"
         )
-    if re.search(r"^\s*workflow_dispatch\s*:", text, re.MULTILINE):
-        errors.append(
-            ".github/workflows/release.yml must not allow manual dispatch"
-        )
-
-    package_metadata_start = text.find("\n  package-metadata:")
-    build_start = text.find("\n  build:", package_metadata_start + 1)
-    package_metadata_job = (
-        text[package_metadata_start:build_start]
-        if package_metadata_start >= 0 and build_start > package_metadata_start
-        else ""
-    )
+    package_metadata_job = _workflow_job(text, "package-metadata")
     release_identity_fragments = (
-        "RELEASE_REF_TYPE: ${{ github.ref_type }}",
-        "RELEASE_TAG: ${{ github.ref_name }}",
-        '--ref-type "$RELEASE_REF_TYPE"',
+        "RELEASE_TAG: ${{ steps.identity.outputs.tag }}",
+        '--ref-type tag',
         '--release-tag "$RELEASE_TAG"',
+        '[ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]',
+        'tag="v$version"',
     )
     if not all(
         fragment in package_metadata_job
         for fragment in release_identity_fragments
     ):
         errors.append(
-            ".github/workflows/release.yml package-metadata job must validate "
+            f"{name} package-metadata job must validate "
             "release identity before builds"
         )
     required_counts = {
         f"CANONICAL_BINARY: {binary}": 1,
         'RUSTFLAGS: ""': 1,
         "tool: cross@0.2.5": 1,
-        "run: cargo build --locked --release --target ${{ matrix.target }}": 2,
-        "run: cargo build --locked --release --no-default-features --target ${{ matrix.target }}": 2,
+        # Full and lite are separate jobs; the Intel macOS cross-build, the
+        # native builds and the Windows builds each carry one command.
+        'run: cargo build --locked --release ${FEATURE_FLAGS:+"$FEATURE_FLAGS"} --target "$BUILD_TARGET"': 3,
         "run: cross build --locked --release --target ${{ matrix.target }}": 1,
         "run: cross build --locked --release --no-default-features --target ${{ matrix.target }}": 1,
-        # 3 jobs produce archives: build (Linux/macOS), build-static (musl), build-windows
-        'archive="${CANONICAL_BINARY}-${{ matrix.target }}.tar.gz"': 3,
-        'archive="${CANONICAL_BINARY}-lite-${{ matrix.target }}.tar.gz"': 3,
+        # 4 jobs produce archives: build, build-macos-intel, build-windows, build-static.
+        'archive="${CANONICAL_BINARY}${ARCHIVE_INFIX}-${BUILD_TARGET}.tar.gz"': 3,
+        'archive="${CANONICAL_BINARY}-${{ matrix.target }}.tar.gz"': 1,
+        'archive="${CANONICAL_BINARY}-lite-${{ matrix.target }}.tar.gz"': 1,
         # All binary archives use the fail-closed GPL payload packager.
-        "python3 scripts/package-release-binary.py \\": 6,
+        "python3 scripts/package-release-binary.py \\": 5,
         '--executable-name "$CANONICAL_BINARY"': 4,
-        '--executable-name "${CANONICAL_BINARY}.exe"': 2,
+        '--executable-name "${CANONICAL_BINARY}.exe"': 1,
         '"$smoke_dir/$CANONICAL_BINARY" --version | grep -Fq -- '
-        '"$CANONICAL_BINARY "': 4,
+        '"$CANONICAL_BINARY "': 3,
         'file "$smoke_dir/$CANONICAL_BINARY" | grep -Fq -- "ARM aarch64"': 2,
         'readelf -l "$smoke_dir/$CANONICAL_BINARY" > '
         '"$smoke_dir/program-headers"': 2,
@@ -421,14 +422,14 @@ def validate_workflow(text: str, binary: str) -> list[str]:
         observed_count = text.count(fragment)
         if observed_count != expected_count:
             errors.append(
-                ".github/workflows/release.yml must contain "
+                f"{name} must contain "
                 f"{fragment!r} exactly {expected_count} time(s), found "
                 f"{observed_count}"
             )
 
     corresponding_source_fragments = (
         "corresponding-source:",
-        'bash scripts/package-corresponding-source.sh "$GITHUB_REF_NAME" . HEAD',
+        'bash scripts/package-corresponding-source.sh "$RELEASE_TAG" . HEAD --allow-pretag-release',
         "name: corresponding-source",
     )
     missing_source_fragments = [
@@ -436,36 +437,30 @@ def validate_workflow(text: str, binary: str) -> list[str]:
     ]
     if missing_source_fragments:
         errors.append(
-            ".github/workflows/release.yml must build and validate vendored "
+            f"{name} must build and validate vendored "
             f"Corresponding Source; missing={missing_source_fragments}"
         )
 
-    static_start = text.find("\n  build-static:")
-    static_end = text.find("\n  build-windows:", static_start + 1)
-    static_job = (
-        text[static_start:static_end]
-        if static_start >= 0 and static_end > static_start
-        else ""
-    )
+    static_job = _workflow_job(text, "build-static")
     if (
         static_job.count("          - os: ubuntu-latest") != 2
         or "ubuntu-24.04-arm" in static_job
     ):
         errors.append(
-            ".github/workflows/release.yml musl builds must run cross from "
+            f"{name} musl builds must run cross from "
             "ubuntu-latest x86_64 hosts"
         )
 
     build_commands = RELEASE_BUILD_COMMAND.findall(text)
     if any("--all-features" in command for command in build_commands):
         errors.append(
-            ".github/workflows/release.yml full archives must use the "
+            f"{name} full archives must use the "
             "supported default feature set, not --all-features"
         )
     for command in build_commands:
         if "--locked" not in command.split():
             errors.append(
-                ".github/workflows/release.yml release builds must pass "
+                f"{name} release builds must pass "
                 f"--locked so Cargo.lock is authoritative: {command.strip()!r}"
             )
     errors.extend(validate_release_version_source(text))
@@ -480,12 +475,12 @@ def validate_workflow(text: str, binary: str) -> list[str]:
             errors.append(f"native-smoke requires independent inventory resolution: {required}")
     archive_smoke_job = _workflow_job(text, "archive-smoke")
     archive_smoke_fragments = (
-        "needs: [package-metadata, inventory-resolution, build, build-static, build-windows]",
+        "needs: [package-metadata, inventory-resolution, build, build-macos-intel, build-static, build-windows]",
         "FULL_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['default'] }}",
         "LITE_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['no-default'] }}",
         '--expected-inventory-digest "$FULL_DIGEST"',
         '--expected-inventory-digest "$LITE_DIGEST"',
-        "name: archives-${{ matrix.target }}",
+        "pattern: archives-${{ matrix.target }}*",
         "bash scripts/install-ci-bubblewrap.sh",
         "kernel.apparmor_restrict_unprivileged_userns=0",
         "python3 scripts/release_artifacts.py smoke \\",
@@ -493,13 +488,14 @@ def validate_workflow(text: str, binary: str) -> list[str]:
         "JS_EXPECTATION: ${{ matrix.js_expectation }}",
         '--expect-js "$JS_EXPECTATION"',
         "--expect-js no",
+        f"          - os: {INTEL_RUNNER}\n            target: x86_64-apple-darwin",
     )
     missing_archive_smoke = [
         fragment for fragment in archive_smoke_fragments if fragment not in archive_smoke_job
     ]
     if missing_archive_smoke:
         errors.append(
-            ".github/workflows/release.yml must native-smoke every exact full/lite "
+            f"{name} must native-smoke every exact full/lite "
             f"archive before checksums; missing={missing_archive_smoke}"
         )
 
@@ -513,20 +509,23 @@ def validate_workflow(text: str, binary: str) -> list[str]:
         'BINARY_NAME="$CANONICAL_BINARY"',
         'BINARY_NAME="${CANONICAL_BINARY}.exe"',
         '-C "editors/vscode/bin/$VSCODE_TARGET" "$BINARY_NAME"',
+        f"          - os: {INTEL_RUNNER}\n            rust-target: x86_64-apple-darwin\n            vscode-target: darwin-x64",
+        "name: archives-${{ matrix.rust-target }}-full",
     )
     missing_vscode = [
         fragment for fragment in vscode_fragments if fragment not in vscode_job
     ]
     if missing_vscode or "node scripts/package-target.mjs" in vscode_job:
         errors.append(
-            ".github/workflows/release.yml must extract only the matching executable "
+            f"{name} must extract only the matching executable "
             "and package VSIX candidates through the npm-owned target scripts; "
             f"missing={missing_vscode}"
         )
 
     checksum_job = _workflow_job(text, "checksums")
     checksum_fragments = (
-        "needs: [archive-smoke, corresponding-source]",
+        "needs: [package-metadata, archive-smoke, corresponding-source]",
+        "python3 scripts/release_artifacts.py expected-names \\",
         "python3 scripts/release_artifacts.py validate-set \\",
         "python3 scripts/release_artifacts.py manifest \\",
         "--root private-artifacts",
@@ -537,14 +536,212 @@ def validate_workflow(text: str, binary: str) -> list[str]:
     ]
     if missing_checksum_gate or "merge-multiple: true" in checksum_job:
         errors.append(
-            ".github/workflows/release.yml must checksum a complete, duplicate-visible "
+            f"{name} must checksum a complete, duplicate-visible "
             f"private artifact set; missing={missing_checksum_gate}"
         )
 
-    publish_release_start = text.find("\n  publish-release:")
-    publish_release_job = (
-        text[publish_release_start:] if publish_release_start >= 0 else ""
+    for fragment in FORBIDDEN_BINARY_PATHS:
+        if fragment in text:
+            errors.append(f"{name} must not reference noncanonical binary path {fragment!r}")
+    errors.extend(validate_intel_cross_build(text))
+    errors.extend(validate_candidate_structure(text, document))
+    errors.extend(validate_release_archive_gates(text))
+    errors.extend(validate_release_action_pins(text))
+    return errors
+
+
+def validate_intel_cross_build(text: str) -> list[str]:
+    """The Intel binary is cross-compiled; only Git is built, and Intel is smoked, natively."""
+    name = CANDIDATE_WORKFLOW
+    errors: list[str] = []
+    git_job = _workflow_job(text, "macos-git")
+    cross_job = _workflow_job(text, "build-macos-intel")
+    git_fragments = (
+        f"runs-on: {INTEL_RUNNER}",
+        "python3 scripts/build-git-runtime.py \\",
+        "--target x86_64-apple-darwin",
+        'MACOSX_DEPLOYMENT_TARGET: "15.0"',
+        "check-macho",
+        "--arch x86_64",
+        "name: macos-git-x86_64-apple-darwin",
     )
+    missing = [fragment for fragment in git_fragments if fragment not in git_job]
+    if missing or "cargo " in git_job:
+        errors.append(
+            f"{name} macos-git must compile only the guarded Git payload natively; missing={missing}"
+        )
+    cross_fragments = (
+        "runs-on: macos-latest",
+        "needs: [package-metadata, macos-git]",
+        "target: x86_64-apple-darwin",
+        "name: macos-git-x86_64-apple-darwin",
+        "MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative",
+        '"$relative/bundle.manifest" | cut -d\' \' -f1)" = "$GIT_PAYLOAD_MANIFEST_SHA256"',
+        "--arch x86_64 --max-min-os 10.12",
+        "run: cargo build --locked --release",
+    )
+    missing = [fragment for fragment in cross_fragments if fragment not in cross_job]
+    if (
+        missing
+        or re.search(rf"^[^#\n]*{INTEL_RUNNER}", cross_job, re.MULTILINE)
+        or "--version" in cross_job
+        or "smoke_dir" in cross_job
+    ):
+        errors.append(
+            f"{name} build-macos-intel must cross-compile on Apple Silicon against the native "
+            "Git payload without executing the binary; "
+            f"missing={missing}"
+        )
+    for job_name in ("build", "build-static", "build-windows"):
+        if re.search(rf"^[^#\n]*{INTEL_RUNNER}", _workflow_job(text, job_name), re.MULTILINE):
+            errors.append(f"{name} {job_name} must not use the slow {INTEL_RUNNER} runner")
+    return errors
+
+
+def validate_candidate_structure(text: str, document: Any) -> list[str]:
+    """Permissions, attestation and assembly of the candidate workflow."""
+    name = CANDIDATE_WORKFLOW
+    errors: list[str] = []
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    if not isinstance(jobs, dict):
+        return [f"{name} must define jobs"]
+    if document.get("permissions") != {"contents": "read"}:
+        errors.append(f"{name} must grant only contents: read by default")
+    concurrency = document.get("concurrency")
+    if (
+        not isinstance(concurrency, dict)
+        or "github.sha" not in str(concurrency.get("group"))
+        or concurrency.get("cancel-in-progress") is not False
+    ):
+        errors.append(f"{name} must serialise candidates per commit without cancelling a running one")
+    attest = jobs.get("attest-manifest")
+    attesting = [
+        job_name
+        for job_name, job in jobs.items()
+        if any(str(step.get("uses", "")).startswith("actions/attest@") for step in job.get("steps", []))
+    ]
+    if attesting != ["attest-manifest"] or text.count("actions/attest@") != 1:
+        errors.append(f"{name} must attest only in the attest-manifest job")
+    if not isinstance(attest, dict):
+        return errors + [f"{name} must define attest-manifest"]
+    condition = str(attest.get("if", ""))
+    if (
+        "github.event_name == 'workflow_dispatch'" not in condition
+        or "github.ref == 'refs/heads/main'" not in condition
+        or _job_needs(attest) != ["assemble"]
+    ):
+        errors.append(
+            f"{name} attest-manifest must run only after assemble, for a dispatch from main"
+        )
+    if attest.get("permissions") != {"contents": "read", "id-token": "write", "attestations": "write"}:
+        errors.append(f"{name} attest-manifest permissions must be exactly contents read, id-token and attestations write")
+    subjects = [
+        step.get("with", {}).get("subject-path")
+        for step in attest.get("steps", [])
+        if str(step.get("uses", "")).startswith("actions/attest@")
+    ]
+    if subjects != ["attest-input/candidate-manifest.json"]:
+        errors.append(f"{name} must attest only candidate-manifest.json")
+    for job_name, job in jobs.items():
+        if not isinstance(job, dict):
+            errors.append(f"{name} job {job_name} is malformed")
+            continue
+        if {"environment", "secrets", "uses"}.intersection(job):
+            errors.append(f"{name} job {job_name} must stay read-only and private")
+        if "permissions" in job and job_name != "attest-manifest":
+            errors.append(f"{name} job {job_name} must not set its own permissions")
+        for step in job.get("steps", []):
+            action = str(step.get("uses", ""))
+            inputs = step.get("with", {})
+            if action.startswith("actions/download-artifact@") and {
+                "run-id", "repository", "github-token"
+            }.intersection(inputs):
+                errors.append(f"{name} job {job_name} must download same-run artifacts")
+            if action.startswith("actions/checkout@") and {"ref", "repository"}.intersection(inputs):
+                errors.append(f"{name} job {job_name} must check out the triggering commit")
+            if action.startswith("actions/upload-artifact@") and (
+                inputs.get("retention-days") != 30 or inputs.get("overwrite") is not True
+            ):
+                errors.append(
+                    f"{name} job {job_name} uploads must overwrite same-run retries and keep 30 days"
+                )
+        condition = job.get("if")
+        if job_name != "attest-manifest" and condition is not None:
+            errors.append(f"{name} job {job_name} must run unconditionally after its needs")
+    assemble = jobs.get("assemble")
+    required_needs = {
+        "package-metadata",
+        "archive-smoke",
+        "corresponding-source",
+        "checksums",
+        "vscode-vsix",
+        "vscode-candidates",
+        "windows-msi",
+        "windows-installer",
+    }
+    if not isinstance(assemble, dict) or required_needs - set(_job_needs(assemble)):
+        errors.append(f"{name} assemble must need every smoke, VSIX and MSI job")
+    else:
+        body = _workflow_job(text, "assemble")
+        for fragment in (
+            "python3 scripts/release_artifacts.py verify-release-set \\",
+            "python3 scripts/release_candidate.py manifest \\",
+            "name: release-set",
+            "name: candidate-manifest",
+        ):
+            if fragment not in body:
+                errors.append(f"{name} assemble must contain {fragment!r}")
+        if body.find("verify-release-set") > body.find("release_candidate.py manifest"):
+            errors.append(f"{name} assemble must verify the set before describing it")
+    return errors
+
+
+RELEASE_TAG_GATE_JOB = "verify-tag"
+RELEASE_TAG_GATE_FRAGMENTS = (
+    "fetch-depth: 0",
+    "+refs/heads/main:refs/remotes/origin/main",
+    'merge-base --is-ancestor "$GITHUB_SHA" origin/main',
+    "python3 scripts/check_catalog_age.py --max-days 45",
+)
+RELEASE_CI_GATE_JOB = "verify-ci"
+RELEASE_CI_GATE_NEEDS = ("verify-tag", "promote", "candidate")
+RELEASE_CI_GATE_FRAGMENTS = (
+    "python3 scripts/verify_release_ci.py",
+    "GH_TOKEN: ${{ github.token }}",
+)
+RELEASE_CI_GATE_PERMISSIONS = {"actions": "read", "checks": "read", "contents": "read"}
+RELEASE_PROMOTE_PERMISSIONS = {"actions": "read", "attestations": "read", "contents": "read"}
+RELEASE_CANDIDATE_PERMISSIONS = {"attestations": "write", "contents": "read", "id-token": "write"}
+RELEASE_PUBLISH_ENVIRONMENT = "release"
+RELEASE_PUBLISH_NEEDS = ("verify-tag", "promote", "candidate", "verify-ci")
+
+
+def _job_needs(job: Any) -> list[str]:
+    needs = job.get("needs", []) if isinstance(job, dict) else []
+    if isinstance(needs, str):
+        return [needs]
+    if isinstance(needs, list):
+        return [need for need in needs if isinstance(need, str)]
+    return []
+
+
+def validate_release_workflow(text: str) -> list[str]:
+    """Validate release.yml: tag trigger, promotion, fallback and publication."""
+    errors: list[str] = []
+    name = RELEASE_WORKFLOW
+    if not re.search(
+        r'^on:\n  push:\n    tags:\n      - ["\']v\*["\']$',
+        text,
+        re.MULTILINE,
+    ):
+        errors.append(f"{name} must trigger on v* tag pushes")
+    if re.search(r"^\s*workflow_dispatch\s*:", text, re.MULTILINE):
+        errors.append(f"{name} must not allow manual dispatch")
+    for stale in ("cargo build", "cross build", "RUSTFLAGS", "CANONICAL_BINARY"):
+        if stale in text:
+            errors.append(f"{name} must not build; {stale!r} belongs in release-candidate.yml")
+
+    publish_job = _workflow_job(text, "publish-release")
     release_notes_fragments = (
         "actions/checkout@",
         "scripts/extract-changelog.py",
@@ -553,22 +750,20 @@ def validate_workflow(text: str, binary: str) -> list[str]:
         "--notes-file release-notes.md",
     )
     missing_release_notes = [
-        fragment
-        for fragment in release_notes_fragments
-        if fragment not in publish_release_job
+        fragment for fragment in release_notes_fragments if fragment not in publish_job
     ]
     if missing_release_notes:
         errors.append(
-            ".github/workflows/release.yml must publish the versioned "
+            f"{name} must publish the versioned "
             f"CHANGELOG section; missing={missing_release_notes}"
         )
     publication_fragments = (
-        "needs: [verify-ci, package-metadata, archive-smoke, corresponding-source, checksums, vscode-candidates, windows-installer]",
-        "python3 scripts/release_artifacts.py validate-set \\",
-        "python3 scripts/release_artifacts.py verify \\",
-        "--manifest private-publish/checksums/SHA256SUMS",
-        "--manifest private-publish/vscode/VSIX_SHA256SUMS",
-        "--manifest private-publish/windows/MSI_SHA256SUMS",
+        "needs: [verify-tag, promote, candidate, verify-ci]",
+        "python3 scripts/release_artifacts.py verify-release-set \\",
+        '--tag "$GITHUB_REF_NAME"',
+        '--version "$RELEASE_VERSION"',
+        "name: release-set",
+        "path: private-publish",
         'mapfile -t assets < <(find private-publish -type f | sort)',
         'gh release create "$tag"',
         "release_flags=(--draft --verify-tag)",
@@ -583,84 +778,46 @@ def validate_workflow(text: str, binary: str) -> list[str]:
         "id-token: write",
         "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
         "subject-path: private-publish/**/*",
+        'RELEASE_VERSION: ${{ needs.promote.outputs.promoted == \'true\' && needs.promote.outputs.version || needs.candidate.outputs.version }}',
+        '"$GITHUB_REF_NAME" != "v$RELEASE_VERSION"',
     )
     missing_publication_gate = [
-        fragment for fragment in publication_fragments if fragment not in publish_release_job
+        fragment for fragment in publication_fragments if fragment not in publish_job
     ]
-    if publish_release_job.count("python3 scripts/release_artifacts.py verify ") != 3:
-        missing_publication_gate.append("one checksum verification for each archive, VSIX and MSI set")
     if missing_publication_gate:
         errors.append(
-            ".github/workflows/release.yml must validate the complete candidate set "
+            f"{name} must validate the complete release set "
             f"before atomic publication; missing={missing_publication_gate}"
         )
     publication_order = (
-        "python3 scripts/release_artifacts.py validate-set \\",
-        "python3 scripts/release_artifacts.py verify \\",
+        "python3 scripts/release_artifacts.py verify-release-set \\",
         "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
         'gh release create "$tag"',
         "--json assets",
         'gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false',
     )
-    publication_positions = [
-        publish_release_job.find(fragment) for fragment in publication_order
-    ]
+    publication_positions = [publish_job.find(fragment) for fragment in publication_order]
     if any(position < 0 for position in publication_positions) or publication_positions != sorted(
         publication_positions
     ):
         errors.append(
-            ".github/workflows/release.yml atomic publication steps must remain ordered: "
-            "validate, verify checksums, create draft, verify remote assets, publish"
+            f"{name} atomic publication steps must remain ordered: "
+            "verify the set, attest, create draft, verify remote assets, publish"
         )
-    if 'gh release upload "$tag"' in publish_release_job:
-        errors.append(
-            ".github/workflows/release.yml must not append assets to an existing release"
-        )
-    forbidden = (
-        "target/${{ matrix.target }}/release/zerostack",
-        "zerostack-${{ matrix.target }}.tar.gz",
-        "zerostack-lite-${{ matrix.target }}.tar.gz",
-    )
-    for fragment in forbidden:
+    if 'gh release upload "$tag"' in publish_job:
+        errors.append(f"{name} must not append assets to an existing release")
+    if "candidate-manifest" in publish_job:
+        errors.append(f"{name} must not publish the candidate manifest")
+    for fragment in FORBIDDEN_BINARY_PATHS:
         if fragment in text:
-            errors.append(
-                ".github/workflows/release.yml must not reference "
-                f"noncanonical binary path {fragment!r}"
-            )
-    errors.extend(validate_release_archive_gates(text))
+            errors.append(f"{name} must not reference noncanonical binary path {fragment!r}")
     errors.extend(validate_release_ci_gate(text))
     errors.extend(validate_release_action_pins(text))
     return errors
 
 
-RELEASE_TAG_GATE_JOB = "verify-tag"
-RELEASE_TAG_GATE_FRAGMENTS = (
-    "fetch-depth: 0",
-    "+refs/heads/main:refs/remotes/origin/main",
-    'merge-base --is-ancestor "$GITHUB_SHA" origin/main',
-    "python3 scripts/check_catalog_age.py --max-days 45",
-)
-RELEASE_CI_GATE_JOB = "verify-ci"
-RELEASE_CI_GATE_NEEDS = ("verify-tag", "checksums", "vscode-candidates", "windows-installer")
-RELEASE_CI_GATE_FRAGMENTS = (
-    "python3 scripts/verify_release_ci.py",
-    "GH_TOKEN: ${{ github.token }}",
-)
-RELEASE_CI_GATE_PERMISSIONS = {"actions": "read", "checks": "read", "contents": "read"}
-RELEASE_PUBLISH_ENVIRONMENT = "release"
-
-
-def _job_needs(job: Any) -> list[str]:
-    needs = job.get("needs", []) if isinstance(job, dict) else []
-    if isinstance(needs, str):
-        return [needs]
-    if isinstance(needs, list):
-        return [need for need in needs if isinstance(need, str)]
-    return []
-
-
 def validate_release_ci_gate(text: str) -> list[str]:
-    """Limit private candidates to main commits and require CI before publication."""
+    """Limit candidates to main commits and require CI before publication."""
 
     try:
         document = parse_yaml_document(text)
@@ -668,7 +825,7 @@ def validate_release_ci_gate(text: str) -> list[str]:
         return [f"release workflow cannot be validated: {error}"]
     jobs = document.get("jobs") if isinstance(document, dict) else None
     if not isinstance(jobs, dict):
-        return [".github/workflows/release.yml must define jobs"]
+        return [f"{RELEASE_WORKFLOW} must define jobs"]
 
     errors: list[str] = []
     if document.get("permissions") != {"contents": "read"}:
@@ -685,6 +842,57 @@ def validate_release_ci_gate(text: str) -> list[str]:
     ]
     if missing:
         errors.append(f"release workflow verify-tag must check ancestry and catalog; missing={missing}")
+    if set(jobs) != {"verify-tag", "promote", "candidate", "verify-ci", "publish-release"}:
+        errors.append(
+            "release workflow must define exactly verify-tag, promote, candidate, verify-ci and publish-release"
+        )
+
+    promote = jobs.get("promote")
+    if not isinstance(promote, dict):
+        errors.append("release workflow must define a promote job")
+    else:
+        body = _workflow_job(text, "promote")
+        if _job_needs(promote) != ["verify-tag"] or "if" in promote:
+            errors.append("release workflow promote must need only verify-tag and run unconditionally")
+        if promote.get("permissions") != RELEASE_PROMOTE_PERMISSIONS:
+            errors.append(
+                f"release workflow promote permissions must be exactly {RELEASE_PROMOTE_PERMISSIONS}"
+            )
+        for fragment in (
+            "python3 scripts/release_candidate.py promote",
+            "GH_TOKEN: ${{ github.token }}",
+            "if: steps.promote.outputs.verified == 'true'",
+            "name: release-set",
+            "promoted: ${{ steps.mark.outputs.promoted }}",
+            'run: echo "promoted=true" >> "$GITHUB_OUTPUT"',
+        ):
+            if fragment not in body:
+                errors.append(f"release workflow promote must contain {fragment!r}")
+        steps = promote.get("steps", [])
+        if not steps or steps[-1].get("id") != "mark" or steps[-1].get("if") != "steps.promote.outputs.verified == 'true'":
+            errors.append("release workflow promote must mark `promoted` last, only after verification")
+        uploads = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+        promoting = [i for i, s in enumerate(steps) if s.get("id") == "promote"]
+        if len(uploads) != 1 or len(promoting) != 1 or uploads[0] < promoting[0]:
+            errors.append("release workflow promote must upload the release set only after verification")
+        elif steps[uploads[0]].get("if") != "steps.promote.outputs.verified == 'true'":
+            errors.append("release workflow promote must upload only a verified release set")
+
+    candidate = jobs.get("candidate")
+    if not isinstance(candidate, dict) or candidate.get("uses") != CANDIDATE_LOCAL_REFERENCE:
+        errors.append(f"release workflow candidate must call {CANDIDATE_LOCAL_REFERENCE}")
+    else:
+        if _job_needs(candidate) != ["verify-tag", "promote"] or candidate.get("if") != RELEASE_CANDIDATE_CONDITION:
+            errors.append(
+                "release workflow candidate must need verify-tag and promote and run only when "
+                "nothing was promoted"
+            )
+        if candidate.get("permissions") != RELEASE_CANDIDATE_PERMISSIONS:
+            errors.append(
+                f"release workflow candidate permissions must be exactly {RELEASE_CANDIDATE_PERMISSIONS}"
+            )
+        if {"secrets", "with", "environment"}.intersection(candidate):
+            errors.append("release workflow candidate must pass no inputs or secrets")
 
     gate = jobs.get(RELEASE_CI_GATE_JOB)
     if not isinstance(gate, dict):
@@ -694,11 +902,11 @@ def validate_release_ci_gate(text: str) -> list[str]:
         not isinstance(gate_needs, list)
         or len(gate_needs) != len(RELEASE_CI_GATE_NEEDS)
         or any(need not in gate_needs for need in RELEASE_CI_GATE_NEEDS)
-        or "if" in gate
+        or gate.get("if") != RELEASE_VERIFY_CI_CONDITION
     ):
         errors.append(
             f"release workflow verify-ci must depend exactly on {RELEASE_CI_GATE_NEEDS} "
-            "and run only after they succeed"
+            "and run only after a promoted candidate or a successful candidate build"
         )
     if gate.get("permissions") != RELEASE_CI_GATE_PERMISSIONS:
         errors.append(
@@ -715,21 +923,24 @@ def validate_release_ci_gate(text: str) -> list[str]:
     if missing:
         errors.append(f"release workflow verify-ci must check the tag's CI; missing={missing}")
 
-    def reaches_gate(name: str, seen: frozenset[str]) -> bool:
-        if name in seen:
+    def reaches_gate(job_name: str, seen: frozenset[str]) -> bool:
+        if job_name in seen:
             return False
-        needs = _job_needs(jobs.get(name))
+        needs = _job_needs(jobs.get(job_name))
         return RELEASE_TAG_GATE_JOB in needs or any(
-            reaches_gate(need, seen | {name}) for need in needs
+            reaches_gate(need, seen | {job_name}) for need in needs
         )
 
-    for name, job in jobs.items():
-        if name != "publish-release" and (
+    for job_name, job in jobs.items():
+        if job_name not in ("publish-release", "candidate") and (
             not isinstance(job, dict)
             or {"environment", "secrets", "uses"}.intersection(job)
-            or ("permissions" in job and name != RELEASE_CI_GATE_JOB)
+            or (
+                "permissions" in job
+                and job_name not in (RELEASE_CI_GATE_JOB, "promote")
+            )
         ):
-            errors.append(f"release workflow job {name} must stay read-only and private")
+            errors.append(f"release workflow job {job_name} must stay read-only and private")
         steps = job.get("steps", []) if isinstance(job, dict) else []
         for step in steps:
             action = str(step.get("uses", ""))
@@ -737,36 +948,43 @@ def validate_release_ci_gate(text: str) -> list[str]:
             if action.startswith("actions/download-artifact@") and {
                 "run-id", "repository", "github-token"
             }.intersection(inputs):
-                errors.append(f"release workflow job {name} must download same-run artifacts")
+                errors.append(f"release workflow job {job_name} must download same-run artifacts")
             if action.startswith("actions/checkout@") and {"ref", "repository"}.intersection(inputs):
-                errors.append(f"release workflow job {name} must check out the tagged commit")
-        if name == RELEASE_TAG_GATE_JOB:
+                errors.append(f"release workflow job {job_name} must check out the tagged commit")
+            if action.startswith("actions/upload-artifact@") and (
+                inputs.get("retention-days") != 30 or inputs.get("overwrite") is not True
+            ):
+                errors.append(
+                    f"release workflow job {job_name} uploads must overwrite same-run retries and keep 30 days"
+                )
+        if job_name == RELEASE_TAG_GATE_JOB:
             continue
-        if not reaches_gate(name, frozenset()):
+        if not reaches_gate(job_name, frozenset()):
             errors.append(
-                f".github/workflows/release.yml job {name} must depend on verify-tag"
-            )
-        condition = job.get("if") if isinstance(job, dict) else None
-        if condition is not None and re.search(r"\b(always|failure|cancelled)\(", str(condition)):
-            errors.append(
-                f".github/workflows/release.yml job {name} must not run after a "
-                "failed release gate"
+                f"{RELEASE_WORKFLOW} job {job_name} must depend on verify-tag"
             )
 
     publish = jobs.get("publish-release")
     if not isinstance(publish, dict):
-        errors.append(".github/workflows/release.yml must define publish-release")
+        errors.append(f"{RELEASE_WORKFLOW} must define publish-release")
         return errors
     if RELEASE_CI_GATE_JOB not in _job_needs(publish):
+        errors.append(f"{RELEASE_WORKFLOW} publish-release must directly need verify-ci")
+    if set(_job_needs(publish)) != set(RELEASE_PUBLISH_NEEDS):
         errors.append(
-            ".github/workflows/release.yml publish-release must directly need verify-ci"
+            f"{RELEASE_WORKFLOW} publish-release must need exactly {RELEASE_PUBLISH_NEEDS}"
+        )
+    if publish.get("if") != RELEASE_PUBLISH_CONDITION:
+        errors.append(
+            f"{RELEASE_WORKFLOW} publish-release must run only after CI and a promoted or "
+            "successfully built candidate"
         )
     environment = publish.get("environment")
     if isinstance(environment, dict):
         environment = environment.get("name")
     if environment != RELEASE_PUBLISH_ENVIRONMENT:
         errors.append(
-            ".github/workflows/release.yml publish-release must run in the "
+            f"{RELEASE_WORKFLOW} publish-release must run in the "
             f"{RELEASE_PUBLISH_ENVIRONMENT!r} environment"
         )
     return errors
@@ -787,67 +1005,46 @@ def validate_release_version_source(text: str) -> list[str]:
     for fragment in (RELEASE_VERSION_OUTPUT, RELEASE_VERSION_EXPORT):
         if fragment not in package_metadata_job:
             errors.append(
-                ".github/workflows/release.yml package-metadata job must export "
+                f"{CANDIDATE_WORKFLOW} package-metadata job must export "
                 f"the Cargo.toml version; missing {fragment!r}"
             )
     for job in RELEASE_VERSION_CONSUMER_JOBS:
         job_text = _workflow_job(text, job)
         if RELEASE_VERSION_CONSUMER not in job_text:
             errors.append(
-                f".github/workflows/release.yml {job} job must consume "
+                f"{CANDIDATE_WORKFLOW} {job} job must consume "
                 f"{RELEASE_VERSION_CONSUMER!r}"
             )
         elif not re.search(
             rf"needs:\s*\[?[^\n]*\bpackage-metadata\b", job_text
         ):
             errors.append(
-                f".github/workflows/release.yml {job} job must list "
+                f"{CANDIDATE_WORKFLOW} {job} job must list "
                 "package-metadata in needs to read its version output"
             )
     for line_number, line in enumerate(text.splitlines(), start=1):
         if HARDCODED_RELEASE_VERSION.search(line):
             errors.append(
-                f".github/workflows/release.yml line {line_number} hard-codes a "
+                f"{CANDIDATE_WORKFLOW} line {line_number} hard-codes a "
                 "release version; use RELEASE_VERSION instead"
             )
     return errors
 
 
 def validate_release_archive_gates(text: str) -> list[str]:
-    """Require exact, duplicate-free archive sets before checksum and release."""
-    matches = list(EXPECTED_ARCHIVE_ARRAY.finditer(text))
-    if len(matches) != 2:
-        return [
-            ".github/workflows/release.yml must contain exactly two expected "
-            f"archive gates, found {len(matches)}"
-        ]
-
-    expected_archives = set(EXPECTED_RELEASE_ARCHIVES)
-    gates = (
-        ("checksum", expected_archives),
-        (
-            "publication",
-            expected_archives
-            | {"SHA256SUMS"}
-            | set(EXPECTED_VSCODE_RELEASE_ARTIFACTS),
-        ),
-    )
+    """The 34-name set lives in release_artifacts.py; workflows must use it, not copies."""
     errors: list[str] = []
-    for match, (gate_name, expected) in zip(matches, gates, strict=True):
-        entries = [line.strip().removeprefix('"').removesuffix('"') for line in match.group("body").splitlines()]
-        observed = set(entries)
-        duplicates = sorted(entry for entry in observed if entries.count(entry) > 1)
-        if duplicates:
-            errors.append(
-                f"release {gate_name} gate contains duplicate entries: {duplicates}"
-            )
-        missing = sorted(expected - observed)
-        unexpected = sorted(observed - expected)
-        if missing or unexpected:
-            errors.append(
-                f"release {gate_name} gate has an invalid archive set; "
-                f"missing={missing}, unexpected={unexpected}"
-            )
+    if EXPECTED_ARCHIVE_ARRAY.search(text):
+        errors.append(
+            f"{CANDIDATE_WORKFLOW} must not keep its own expected archive list; "
+            "use scripts/release_artifacts.py"
+        )
+    for job, fragment in (
+        ("checksums", f"{RELEASE_SET_HELPER} expected-names"),
+        ("assemble", f"{RELEASE_SET_HELPER} verify-release-set"),
+    ):
+        if fragment not in _workflow_job(text, job):
+            errors.append(f"{CANDIDATE_WORKFLOW} {job} must derive the release set with {fragment!r}")
     return errors
 
 
@@ -1195,11 +1392,10 @@ def validate_file_fragments(root: Path, binary: str) -> list[str]:
             'REQUIRED_DOCUMENTS = ("LICENSE", "NOTICE", "SOURCE.md", "THIRD_PARTY_LICENSES")',
             "verify_third_party_inventory(",
         ),
-        ".github/workflows/release.yml": (
+        ".github/workflows/release-candidate.yml": (
             "python3 scripts/third_party_licenses.py generate",
-            "--output target/third-party/lite/THIRD_PARTY_LICENSES",
-            '--third-party-licenses "target/third-party/full/THIRD_PARTY_LICENSES"',
-            '--third-party-licenses "target/third-party/lite/THIRD_PARTY_LICENSES"',
+            "--output target/third-party/THIRD_PARTY_LICENSES",
+            '--third-party-licenses "target/third-party/THIRD_PARTY_LICENSES"',
             "--inventory-features default",
             "--inventory-features no-default",
             '"$BINARY_NAME" THIRD_PARTY_LICENSES',
@@ -1957,13 +2153,18 @@ def validate(
     if binary is None:
         return errors
 
-    workflow_path = root / ".github/workflows/release.yml"
+    workflow_path = root / CANDIDATE_WORKFLOW
     if not workflow_path.is_file():
-        errors.append("release workflow is missing")
+        errors.append("release candidate workflow is missing")
     else:
         errors.extend(
             validate_workflow(workflow_path.read_text(encoding="utf-8"), binary)
         )
+    release_path = root / RELEASE_WORKFLOW
+    if not release_path.is_file():
+        errors.append("release workflow is missing")
+    else:
+        errors.extend(validate_release_workflow(release_path.read_text(encoding="utf-8")))
     cross_config_path = root / "Cross.toml"
     if not cross_config_path.is_file():
         errors.append("Cross.toml is required for immutable musl build images")

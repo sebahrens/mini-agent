@@ -60,7 +60,7 @@ class VsCodeCiWorkflowTests(unittest.TestCase):
     def test_ci_and_release_install_the_manifest_toolchain_before_dependencies(self) -> None:
         manifest = json.loads((REPOSITORY_ROOT / "editors/vscode/package.json").read_text())
         self.assertRegex(manifest["packageManager"], r"^npm@\d+\.\d+\.\d+$")
-        release = (REPOSITORY_ROOT / ".github/workflows/release.yml").read_text()
+        release = (REPOSITORY_ROOT / ".github/workflows/release-candidate.yml").read_text()
         release_job = re.search(
             r"(?ms)^  vscode-vsix:\n(?P<body>.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
             release,
@@ -103,7 +103,7 @@ class VsCodeCiWorkflowTests(unittest.TestCase):
             "            --output editors/vscode/bin/linux-x64/THIRD_PARTY_LICENSES",
             self.body,
         )
-        release = (REPOSITORY_ROOT / ".github/workflows/release.yml").read_text()
+        release = (REPOSITORY_ROOT / ".github/workflows/release-candidate.yml").read_text()
         self.assertIn(
             '-C "editors/vscode/bin/$VSCODE_TARGET" "$BINARY_NAME" THIRD_PARTY_LICENSES',
             release,
