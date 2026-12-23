@@ -41,7 +41,7 @@ The archive entries are sorted and share the tagged commit's timestamp, so rebui
 from the same tag with the same locked dependencies reproduces it byte for byte.
 
 Cross-target release settings and pinned build-container identities are in `Cross.toml` and
-`.github/workflows/release.yml`. See `docs/agent/PUBLISHING_RELEASES.md` for the complete release
+`.github/workflows/release-candidate.yml` and `.github/workflows/release.yml`. See `docs/agent/PUBLISHING_RELEASES.md` for the complete release
 procedure.
 
 The project will retain each Corresponding Source asset for as long as it distributes the matching

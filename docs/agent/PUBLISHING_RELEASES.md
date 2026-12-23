@@ -306,8 +306,10 @@ and reuses it. For a normal release:
    pushes only the tag.
 
 The Release run then finds the candidate, verifies it (below) and publishes the same set without
-rebuilding anything. The tag CI run reuses the ordinary test and Clippy results from step 3 when
-they are younger than 24 hours (see below) and runs only the tag-only gates. Use `just release`
+rebuilding anything. When the `main` CI run and the release-gates run from step 3 both
+started within the last 24 hours, the tag CI run reuses them and runs only `changes`, `fmt` and a
+fresh `dependency-policy`; any gap runs the full tag CI (see
+[CI impact](../development/ci-impact.md)). Use `just release`
 only when the competition does not matter, for example for a prerelease. Tagging early or without a
 candidate is still correct, only slower: the Release run falls back to building the set itself.
 
