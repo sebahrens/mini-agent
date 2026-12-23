@@ -701,31 +701,32 @@ impl WorkspaceBinding {
         let (parent, name) = self.open_parent(&path, true)?;
         let temp = sibling_temp_name(&name);
         let result = (|| {
-            // Exclude every guarded spawn while the writable descriptor exists: a
-            // concurrent fork would copy it into a child until that child's exec,
-            // and an immediate exec of this file would fail with ETXTBSY.
-            let _exec_write = crate::process_creation::executable_write_guard();
-            let mut options = cap_std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
             {
-                use cap_std::fs::OpenOptionsExt;
-                // Workspace files follow ordinary creation semantics: the
-                // caller's umask narrows 0666. Private application state uses
-                // the separate restrictive atomic-write helpers in `fs`.
-                options.mode(0o666);
+                // Exclude every guarded spawn while the writable descriptor exists: a
+                // concurrent fork would copy it into a child until that child's exec,
+                // and an immediate exec of this file would fail with ETXTBSY.
+                let _exec_write = crate::process_creation::executable_write_guard();
+                let mut options = cap_std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::OpenOptionsExt;
+                    // Workspace files follow ordinary creation semantics: the
+                    // caller's umask narrows 0666. Private application state uses
+                    // the separate restrictive atomic-write helpers in `fs`.
+                    options.mode(0o666);
+                }
+                let mut file = parent.open_with(&temp, &options)?;
+                if private {
+                    crate::fs::prepare_new_private_file(&file.try_clone()?.into_std())?;
+                }
+                file.write_all(content)?;
+                file.flush()?;
+                // Close the writer before the file becomes reachable by its final
+                // name so it is never open for writing while another thread can
+                // exec it (ETXTBSY).
+                drop(file);
             }
-            let mut file = parent.open_with(&temp, &options)?;
-            if private {
-                crate::fs::prepare_new_private_file(&file.try_clone()?.into_std())?;
-            }
-            file.write_all(content)?;
-            file.flush()?;
-            // Close the writer before the file becomes reachable by its final
-            // name so it is never open for writing while another thread can
-            // exec it (ETXTBSY).
-            drop(file);
-            drop(_exec_write);
             match parent.hard_link(&temp, &parent, &name) {
                 Ok(()) => Ok(()),
                 // Filesystems without link(2) (exFAT/FAT, some SMB/FUSE): a
