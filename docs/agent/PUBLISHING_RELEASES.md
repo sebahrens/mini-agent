@@ -194,7 +194,7 @@ smoke test of the exact store output before any install claim returns.
 
 ## Release workflow dependency pins
 
-Every remote action in `.github/workflows/release.yml` is pinned to an immutable, reviewed
+Every remote action in `.github/workflows/release.yml` and `.github/workflows/release-candidate.yml` is pinned to an immutable, reviewed
 40-character commit SHA and carries its human-readable version in a trailing comment. Dependabot's
 root `github-actions` updater advances the SHA and version comment together. The offline
 `APPROVED_RELEASE_ACTIONS` map in `scripts/check-package-metadata.py` then requires a maintainer to
@@ -282,30 +282,79 @@ the metadata they validate is the metadata in the commit they tag. Both also run
 `cargo test --locked` before anything is pushed or tagged; `just add-tag` re-checks that the tree
 is still clean after the tests.
 
-## Release timing: tag only after `main` CI is green
+## Release sequence: build the candidate on `main`, then tag
 
 `just release` pushes the bump commit and the tag back to back. That starts three workflows at
 once: the `main` CI run, the tag CI run and the Release run. They compete for the same hosted
 runners, macOS above all, and the tag CI run cannot reuse `main` results that do not exist yet.
-For v1.12.4 that took the Release run 2 h 46 min (about 30 min queued before the builds, about
-35 min queued for a second macOS runner, 21 min waiting for the tag CI run). The build legs
-themselves took 35-67 min; the remainder of a run without queueing is an estimate, not a
-measurement, and no duration is promised.
+For v1.12.4 that took the Release run 2 h 46 min. For v1.12.5 the tag-to-publish-check time was
+116 min, of which the x86_64 macOS build on the slow `macos-15-intel` runner was the critical path
+(109 min: 66 min full, 27 min lite, 12 min Rust install). No duration is promised for later runs.
 
-For a normal release, separate the push from the tag:
+The slow, release-only work therefore happens on `main` before the tag, and the tag run verifies
+and reuses it. For a normal release:
 
 1. Bump `Cargo.toml`, update `CHANGELOG.md`, run `just pre-release`, then commit as
    `bump to vX.Y.Z` and push the branch (the steps `just release` performs, minus the tag).
-2. Wait until the `ci-success` check of that exact commit is green on `main`
-   (`gh run list --workflow ci.yml --branch main --commit "$(git rev-parse HEAD)"`, then
-   `gh run watch RUN_ID --exit-status`).
-3. Run `just add-tag`. It re-runs `cargo test --locked`, validates the metadata, and creates and
+2. Run `just release-candidate`. It dispatches, for that exact `main` commit,
+   `gh workflow run release-candidate.yml --ref main` (every archive, smoke test, VSIX, MSI and the
+   assembled release set) and `gh workflow run ci.yml --ref main -f scope=release-gates` (the
+   release-only CI gates). `just release-candidate-status` lists the runs for `HEAD`.
+3. Wait until the `main` CI run, the release-gates run and the release candidate run are all green
+   **for the same commit**.
+4. Run `just add-tag`. It re-runs `cargo test --locked`, validates the metadata, and creates and
    pushes only the tag.
 
-The tag CI run then reuses the ordinary test and Clippy results from step 2 (see below) and runs
-only the tag-only gates, and the Release run no longer waits behind a full CI matrix. Use
-`just release` only when the competition does not matter, for example for a prerelease. Tagging
-early is still correct, only slower: `verify-ci` waits for the tag's own `ci-success`.
+The Release run then finds the candidate, verifies it (below) and publishes the same set without
+rebuilding anything. The tag CI run reuses the ordinary test and Clippy results from step 3 when
+they are younger than 24 hours (see below) and runs only the tag-only gates. Use `just release`
+only when the competition does not matter, for example for a prerelease. Tagging early or without a
+candidate is still correct, only slower: the Release run falls back to building the set itself.
+
+### How the Release run uses the candidate
+
+`release-candidate.yml` is a reusable workflow (`workflow_call`) that is also dispatchable
+(`workflow_dispatch`, no inputs). It holds every job from `package-metadata` through
+`windows-installer` and a final `assemble` job that runs only after every smoke, VSIX and MSI job
+succeeded. `assemble` re-validates the complete release set, uploads it as one `release-set`
+artifact, and uploads a separate `candidate-manifest.json` (schema version, repository, commit,
+version, tag, run id and attempt, and the sha256 and size of every file). Without a tag, the
+version-derived tag name `v<version>` stands in for `GITHUB_REF_NAME`, and
+`package-corresponding-source.sh --allow-pretag-release` accepts the label only when it equals
+`v<Cargo version>` (an existing tag is still checked against `HEAD` exactly). A dispatch from
+`main` additionally attests only `candidate-manifest.json`; that job alone holds the `id-token`
+and `attestations` write permissions and never runs when the workflow is called by `release.yml`.
+
+On a tag, `release.yml` runs `verify-tag` and then a `promote` job (`scripts/release_candidate.py
+promote`). It accepts a candidate run only if all of these hold:
+
+- workflow path exactly `.github/workflows/release-candidate.yml` with the matching workflow id,
+  event `workflow_dispatch`, branch `main`, and `head_sha` equal to the tagged commit;
+- repository and head repository are this repository, the run completed with conclusion
+  `success`, and it started within the last 7 days (the newest such run wins; a rerun attempt is
+  acceptable);
+- the `release-set` and `candidate-manifest` artifacts exist exactly once, are not expired, belong
+  to that run and commit, and match the digest GitHub reports for them.
+
+It then extracts the zips defensively (no absolute paths, `..`, links, duplicates or oversize
+entries), runs `gh attestation verify` on the manifest pinned to the signer workflow
+`release-candidate.yml`, source ref `refs/heads/main`, source digest equal to the tag commit, and
+denies self-hosted runners, checks the manifest fields against the tag, commit, version and run
+id, and requires the file set and every hash to match the manifest exactly. Only after all of that
+does it upload `release-set` to the current run and set `promoted=true`.
+
+Promotion never fails open. A missing candidate, any mismatch, and any unexpected error produce
+`promoted=false` plus a `::warning::` that names the reason, and no unverified file is uploaded.
+The `candidate` job in `release.yml` then calls `release-candidate.yml` on the tag and builds the
+set from scratch. `verify-ci` and `publish-release` need either a promoted set or a successful
+candidate call; a failed, skipped or cancelled candidate never reaches publication.
+
+What is trusted, and why: the tag only publishes bytes that a main-branch run of the reviewed
+candidate workflow produced for exactly the tagged commit, whose manifest carries a signed
+provenance attestation tied to that workflow and ref, and whose every file is hashed. The release
+job still re-verifies the complete 34-file set, attests every file as `release.yml` at the tag
+(the signer `install.sh` pins), and is still gated by `verify-ci` and the protected `release`
+environment. The manifest is never a release asset.
 
 ## CI gate before release
 
@@ -339,18 +388,20 @@ A release is built and published only from a commit CI has passed:
   native containment, dependency and release-specific checks, and publication still requires the
   tag run's `ci-success`.
 - The release workflow's first job, `verify-tag`, checks that the tagged commit is an ancestor of
-  `origin/main` and that the embedded model catalog is current. The read-only candidate jobs run
-  alongside the separate tag CI workflow. Release build jobs provide the exact platform archives
-  that native smoke, VSIX packaging and MSI packaging reuse within the same workflow run.
-- `verify-ci` starts after ancestry and the archive, VSIX and MSI candidate sets have passed.
-  A failed packaging job skips the waiter. Once started, the waiter checks for a successful
-  `ci-success` from the same tag push for up to 150 minutes. Only the tag CI run qualifies.
-- `publish-release` requires both that CI result and the complete candidate set. It verifies the
-  archive, VSIX and MSI manifests before attestation and runs in the protected `release` deployment
-  environment.
+  `origin/main` and that the embedded model catalog is current. The `promote` job then reuses a
+  verified `main` candidate; otherwise the read-only candidate jobs run alongside the separate tag
+  CI workflow. Either way the candidate's build jobs provide the exact platform archives that native
+  smoke, VSIX packaging and MSI packaging reuse within the same workflow run.
+- `verify-ci` starts once a candidate was promoted, or after a rebuilt candidate set passed, so on
+  the promoted path it polls from the start of the run. A failed rebuild skips the waiter. Once
+  started, the waiter checks for a successful `ci-success` from the same tag push for up to 150
+  minutes. Only the tag CI run qualifies.
+- `publish-release` requires that CI result and the complete release set (promoted or rebuilt). It
+  re-verifies all 34 expected names and their checksum manifests before attestation and runs in the
+  protected `release` deployment environment.
 
 If CI flakes, rerun the failing jobs on the tag's CI run, wait for `ci-success`, and rerun
-`verify-ci` on the release run. Successful candidate jobs can be reused.
+`verify-ci` on the release run. Successful candidate jobs (and a promoted set) can be reused.
 
 ### Repository settings (live)
 
@@ -422,6 +473,18 @@ On both Ubuntu GNU runners (x86-64 and ARM64), it explicitly installs the native
 The action leaves macOS on its system toolchain; musl and Windows retain their separate payload
 provisioning paths. Cargo's guarded Git bootstrap never installs missing packages itself.
 
+Full and lite archives build as separate parallel jobs (matrix rows) for every native, macOS and
+Windows target; artifacts are named `archives-<target>-full` and `archives-<target>-lite` and the
+static musl jobs keep `archives-<target>`. The x86_64 macOS Rust binary is cross-compiled with
+`--target x86_64-apple-darwin` on Apple Silicon (`macos-latest`). `scripts/build-git-runtime.py`
+still refuses to cross-compile Git, so the small `macos-git` job builds only the guarded Git payload
+natively on `macos-15-intel`, uploads the bundle, and the cross job consumes it through
+`MINI_AGENT_GIT_RUNTIME_BUNDLE` after re-checking the manifest digest. The x86_64 binary is never run
+on the Apple Silicon builder. The architecture and minimum macOS version of every built Mach-O file are
+checked (`scripts/release_artifacts.py check-macho`): the x86_64 Rust binary must stay at or below
+10.12 and the Intel Git payload at or below 15.0, the values of v1.12.5. The clean-host archive smoke
+test and the VSIX check for Intel stay on `macos-15-intel`.
+
 The musl Git payloads compile on matching native Ubuntu runners. Both Rust Cross jobs
 use x86-64 runners and consume the corresponding Git bundle and native record from
 the same workflow run. Corresponding Source assembly can begin once the musl and
@@ -436,8 +499,9 @@ Docker run allows at least 1,800 seconds or the compilation budget plus 300 seco
 is greater; Docker image construction and source collection retain their separate 1,800-second
 bounds. Timeout and interruption still retire the owned make process group and named container.
 
-Manual branch dispatch is intentionally disabled, so a branch name can
-never become a public release identity. Tags containing a prerelease suffix (for example,
+Manual branch dispatch of `release.yml` is intentionally disabled, so a branch name can
+never become a public release identity. (`release-candidate.yml` may be dispatched, but it never
+publishes and its tag name is derived from the Cargo version.) Tags containing a prerelease suffix (for example,
 `v2.0.0-rc.1`) publish as GitHub prereleases. Use the complete version in Cargo, the VS Code
 manifest and the changelog heading, for example `## [2.0.0-rc.1]`. Set the Cargo version, run
 `just pre-release`, commit the version changes and add the tag with `just add-tag`. Tag a new
@@ -640,6 +704,8 @@ These are useful for partial workflows or recovery:
 |---------|---------|
 | `just sync-version` | Sync `Cargo.toml` version to packaging, VS Code, Windows, and ACP registry files; resets recipe digests to the placeholder when the version changes (no commit) |
 | `just pre-release` | Same as `sync-version` (alias used by `release`) |
+| `just release-candidate` | Dispatch the release candidate and the `release-gates` CI scope for the pushed tip of `main` (no tag, no release) |
+| `just release-candidate-status` | List the CI and release-candidate runs for `HEAD` on `main` |
 | `just add-tag` | Run `cargo test --locked`, validate, tag, and push the current Cargo version (no version bump) |
 | `just remove-tag [VERSION]` | Delete a local + remote tag (interactive picker if omitted) |
 | `just aur-checksums` | Update AUR checksums only |

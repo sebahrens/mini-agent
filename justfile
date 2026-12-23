@@ -82,6 +82,36 @@ remove-tag VERSION="":
     git push --delete origin "$tag"
     echo "Removed tag $tag"
 
+# Build and smoke-test the complete release set on main before tagging. Dispatches
+# the release candidate and the release-gates CI scope for HEAD (which must be
+# the pushed tip of main); neither creates a tag or a release.
+release-candidate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git fetch origin main --quiet
+    HEAD_SHA=$(git rev-parse HEAD)
+    if [ "$(git rev-parse origin/main)" != "$HEAD_SHA" ]; then
+        echo "HEAD $HEAD_SHA is not the tip of origin/main; push the bump commit first." >&2
+        exit 1
+    fi
+    gh workflow run release-candidate.yml --ref main
+    gh workflow run ci.yml --ref main -f scope=release-gates
+    echo "Dispatched the release candidate and CI release gates for ${HEAD_SHA}."
+    echo "Wait until main CI, the release gates and the candidate are green for this commit"
+    echo "(just release-candidate-status), then: just add-tag"
+
+# Show the main CI, release-gates and release-candidate runs for HEAD
+release-candidate-status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    HEAD_SHA=$(git rev-parse HEAD)
+    for workflow in ci.yml release-candidate.yml; do
+        echo "== ${workflow} @ ${HEAD_SHA}"
+        gh run list --workflow "$workflow" --branch main --commit "$HEAD_SHA" \
+            --json databaseId,event,status,conclusion,createdAt \
+            --jq '.[] | "\(.databaseId) \(.event) \(.status) \(.conclusion) \(.createdAt)"'
+    done
+
 # ---- Packaging: version sync ----
 
 # Sync version from Cargo.toml to all packaging files
@@ -174,7 +204,7 @@ release BUMP:
 # Run after bumping Cargo.toml version (syncs version strings, no network needed)
 pre-release: sync-version
     @echo "=== pre-release done: version synced across all packaging files ==="
-    @echo "Next: commit and push the bump, wait for ci-success on main for that commit, then: just add-tag"
+    @echo "Next: commit and push the bump, run just release-candidate, wait until main CI, the release gates and the candidate are green for that commit, then: just add-tag"
     @echo "After the GitHub release is published: just post-release"
 
 # Run after the GitHub release has been published (needs tag archive + binaries to be available)
