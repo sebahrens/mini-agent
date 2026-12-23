@@ -701,6 +701,10 @@ impl WorkspaceBinding {
         let (parent, name) = self.open_parent(&path, true)?;
         let temp = sibling_temp_name(&name);
         let result = (|| {
+            // Exclude every guarded spawn while the writable descriptor exists: a
+            // concurrent fork would copy it into a child until that child's exec,
+            // and an immediate exec of this file would fail with ETXTBSY.
+            let _exec_write = crate::process_creation::executable_write_guard();
             let mut options = cap_std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -721,6 +725,7 @@ impl WorkspaceBinding {
             // name so it is never open for writing while another thread can
             // exec it (ETXTBSY).
             drop(file);
+            drop(_exec_write);
             match parent.hard_link(&temp, &parent, &name) {
                 Ok(()) => Ok(()),
                 // Filesystems without link(2) (exFAT/FAT, some SMB/FUSE): a
