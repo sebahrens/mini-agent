@@ -164,6 +164,74 @@ class CorrespondingSourceIdentityTests(unittest.TestCase):
         self.assertEqual(2, result.returncode)
         self.assertIn("restricted to labels ending in -ci", result.stderr)
 
+    def commit_cargo_version(self, version: str) -> None:
+        (self.repository / "Cargo.toml").write_text(
+            f'[package]\nname = "mini-agent"\nversion = "{version}"\n', encoding="utf-8"
+        )
+        subprocess.run(["git", "add", "Cargo.toml"], cwd=self.repository, check=True)
+        subprocess.run(
+            ["git", "commit", "--quiet", "-m", "bump"], cwd=self.repository, check=True
+        )
+
+    def run_pretag(self, label: str) -> subprocess.CompletedProcess[str]:
+        # The missing npm makes every accepted label stop at a fixed, later gate.
+        return subprocess.run(
+            [
+                "bash",
+                str(SCRIPT),
+                label,
+                str(self.repository / "out"),
+                "HEAD",
+                "--allow-pretag-release",
+            ],
+            cwd=self.repository,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "NPM": str(self.repository / "no-such-npm")},
+        )
+
+    def test_pretag_release_accepts_only_the_label_of_the_cargo_version(self) -> None:
+        self.commit_cargo_version("1.2.3")
+
+        accepted = self.run_pretag("v1.2.3")
+        self.assertEqual(2, accepted.returncode)
+        self.assertIn("npm is required", accepted.stderr)
+        self.assertNotIn("release tag does not exist", accepted.stderr)
+
+        for label in ("v1.2.4", "v1.2.3-ci", "v1.2.3-rc.1"):
+            with self.subTest(label=label):
+                rejected = self.run_pretag(label)
+                self.assertEqual(2, rejected.returncode)
+                self.assertIn("does not match the Cargo version", rejected.stderr)
+
+    def test_pretag_release_requires_a_cargo_version_at_the_commit(self) -> None:
+        rejected = self.run_pretag("v1.2.3")
+
+        self.assertEqual(2, rejected.returncode)
+        self.assertIn("does not match the Cargo version", rejected.stderr)
+
+    def test_pretag_release_does_not_relax_an_existing_tag(self) -> None:
+        self.commit_cargo_version("1.2.3")
+        subprocess.run(["git", "tag", "v1.2.3"], cwd=self.repository, check=True)
+        (self.repository / "marker").write_text("later\n", encoding="utf-8")
+        subprocess.run(["git", "add", "marker"], cwd=self.repository, check=True)
+        subprocess.run(
+            ["git", "commit", "--quiet", "-m", "later"], cwd=self.repository, check=True
+        )
+
+        rejected = self.run_pretag("v1.2.3")
+
+        self.assertEqual(2, rejected.returncode)
+        self.assertIn("does not resolve to release tag", rejected.stderr)
+
+    def test_pretag_release_is_off_without_the_flag(self) -> None:
+        self.commit_cargo_version("1.2.3")
+
+        result = self.run_packager("v1.2.3", str(self.repository), "HEAD")
+
+        self.assertEqual(2, result.returncode)
+        self.assertIn("release tag does not exist", result.stderr)
+
     def test_modified_license_fails_before_source_packaging(self) -> None:
         (self.repository / "LICENSE").write_text("not the GPL\n", encoding="utf-8")
         subprocess.run(["git", "add", "LICENSE"], cwd=self.repository, check=True)
@@ -562,7 +630,7 @@ class WorkflowNodePolicyTests(unittest.TestCase):
         setup = "uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0"
         verify = "test \"npm@$(npm --version)\" = \"$(node --print \"require('./package.json').packageManager\")\""
         for workflow, name in (
-            ("release.yml", "corresponding-source"),
+            ("release-candidate.yml", "corresponding-source"),
             ("ci.yml", "corresponding-source"),
         ):
             with self.subTest(workflow=workflow, job=name):
@@ -610,7 +678,7 @@ class WorkflowNodePolicyTests(unittest.TestCase):
                     self.assertRegex(line, r"uses: [\w./-]+@[0-9a-f]{40} # v\d")
 
     def test_release_archive_never_reads_the_ci_cache(self) -> None:
-        body = self.job("release.yml", "corresponding-source")
+        body = self.job("release-candidate.yml", "corresponding-source")
         self.assertNotIn("actions/cache", body)
         self.assertNotIn("--npm-vendor-cache", body)
 

@@ -8,11 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  CANONICAL_BINARY: mini-agent
-  # setup-rust-toolchain otherwise injects -D warnings into release builds.
-  RUSTFLAGS: ""
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -40,10 +35,74 @@ jobs:
       - name: Require a recent model catalog snapshot
         run: python3 scripts/check_catalog_age.py --max-days 45
 
+  # Reuse the release set a `release-candidate.yml` dispatch built, smoke-tested
+  # and attested on main for exactly this commit. The script fails closed: any
+  # missing or mismatching evidence, and any unexpected error, leaves
+  # `promoted` unset, and the candidate job below builds the set from scratch.
+  promote:
+    name: Promote a verified release candidate
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    outputs:
+      # Only the last step sets this, after the verified set is uploaded.
+      promoted: ${{ steps.mark.outputs.promoted }}
+      version: ${{ steps.promote.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify and stage the candidate
+        id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release_candidate.py promote \
+            --cargo-toml Cargo.toml \
+            --workdir "$RUNNER_TEMP/promote" \
+            --output "$RUNNER_TEMP/promoted/release-set"
+
+      - name: Upload the verified release set
+        if: steps.promote.outputs.verified == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-set
+          path: ${{ runner.temp }}/promoted/release-set
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - name: Mark the candidate promoted
+        id: mark
+        if: steps.promote.outputs.verified == 'true'
+        run: echo "promoted=true" >> "$GITHUB_OUTPUT"
+
+  # Fallback: build the same release set from this tag. The called workflow
+  # never publishes. Its attestation job only runs for a dispatch from main,
+  # but the caller has to grant the permissions that job declares.
+  candidate:
+    name: Build the release candidate
+    needs: [verify-tag, promote]
+    if: ${{ !cancelled() && needs.verify-tag.result == 'success' && needs.promote.outputs.promoted != 'true' }}
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/release-candidate.yml
+
   verify-ci:
     name: Verify CI passed for the tagged commit
-    # A packaging failure skips polling. The exact tag CI still gates publication.
-    needs: [verify-tag, checksums, vscode-candidates, windows-installer]
+    # Starts as soon as a verified candidate was promoted. On the fallback path
+    # it starts once the rebuilt set is complete; the exact tag CI still gates
+    # publication either way.
+    needs: [verify-tag, promote, candidate]
+    if: ${{ !cancelled() && needs.verify-tag.result == 'success' && ((needs.promote.result == 'success' && needs.promote.outputs.promoted == 'true') || needs.candidate.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 160
     permissions:
@@ -60,919 +119,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/verify_release_ci.py --timeout-seconds 9000 --interval-seconds 30
 
-  package-metadata:
-    needs: verify-tag
-    runs-on: ubuntu-latest
-    outputs:
-      # The single source of the VSIX and SBOM version for every later job.
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: "1.96.0"
-
-      - name: Validate Cargo and package metadata
-        env:
-          RELEASE_REF_TYPE: ${{ github.ref_type }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python3 scripts/check-package-metadata.py \
-            --ref-type "$RELEASE_REF_TYPE" \
-            --release-tag "$RELEASE_TAG"
-
-      - name: Read the release version from Cargo.toml
-        id: version
-        run: |
-          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          if [ -z "$version" ]; then
-            echo "ERROR: Cargo.toml has no package version" >&2
-            exit 1
-          fi
-          extension_version=$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' editors/vscode/package.json | head -1)
-          if [ "$extension_version" != "$version" ]; then
-            echo "ERROR: editors/vscode/package.json version $extension_version != Cargo $version" >&2
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-  build:
-    name: ${{ matrix.target }}
-    needs: [verify-tag, package-metadata]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: "1.96.0"
-          target: ${{ matrix.target }}
-
-      - name: Prepare guarded Git runtime
-        uses: ./.github/actions/prepare-git-runtime
-
-      - name: Generate third-party license inventories
-        run: |
-          cargo fetch --locked
-          python3 scripts/third_party_licenses.py generate \
-            --target ${{ matrix.target }} \
-            --output target/third-party/full/THIRD_PARTY_LICENSES
-          python3 scripts/third_party_licenses.py generate \
-            --target ${{ matrix.target }} \
-            --no-default-features \
-            --output target/third-party/lite/THIRD_PARTY_LICENSES
-
-      - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
-
-      - name: Package and smoke binary
-        run: |
-          archive="${CANONICAL_BINARY}-${{ matrix.target }}.tar.gz"
-          python3 scripts/package-release-binary.py \
-            --binary "target/${{ matrix.target }}/release/$CANONICAL_BINARY" \
-            --archive "$archive" \
-            --executable-name "$CANONICAL_BINARY" \
-            --third-party-licenses "target/third-party/full/THIRD_PARTY_LICENSES"
-          smoke_dir="$(mktemp -d)"
-          tar xzf "$archive" -C "$smoke_dir"
-          "$smoke_dir/$CANONICAL_BINARY" --version | grep -Fq -- "$CANONICAL_BINARY "
-          rm -rf "$smoke_dir"
-
-      - name: Build lite
-        run: cargo build --locked --release --no-default-features --target ${{ matrix.target }}
-
-      - name: Package and smoke lite binary
-        run: |
-          archive="${CANONICAL_BINARY}-lite-${{ matrix.target }}.tar.gz"
-          python3 scripts/package-release-binary.py \
-            --binary "target/${{ matrix.target }}/release/$CANONICAL_BINARY" \
-            --archive "$archive" \
-            --executable-name "$CANONICAL_BINARY" \
-            --third-party-licenses "target/third-party/lite/THIRD_PARTY_LICENSES"
-          smoke_dir="$(mktemp -d)"
-          tar xzf "$archive" -C "$smoke_dir"
-          "$smoke_dir/$CANONICAL_BINARY" --version | grep -Fq -- "$CANONICAL_BINARY "
-          rm -rf "$smoke_dir"
-
-      - name: Upload archives
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: archives-${{ matrix.target }}
-          path: |
-            ${{ env.CANONICAL_BINARY }}-${{ matrix.target }}.tar.gz
-            ${{ env.CANONICAL_BINARY }}-lite-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  musl-git:
-    name: Native Git (${{ matrix.target }})
-    needs: [verify-tag, package-metadata]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build the guarded static Git payload
-        shell: bash
-        env:
-          MINI_AGENT_GIT_COMPILE_TIMEOUT_SECONDS: ${{ matrix.target == 'aarch64-unknown-linux-musl' && vars.MINI_AGENT_GIT_ARM64_MUSL_COMPILE_TIMEOUT_SECONDS || '' }}
-        run: |
-          relative="target/git-runtime-payloads/${{ matrix.target }}"
-          bundle="$GITHUB_WORKSPACE/$relative"
-          python3 scripts/build-git-runtime-musl.py \
-            --target '${{ matrix.target }}' --output "$bundle" \
-            --native-sources-output "$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
-          {
-            echo "MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative"
-            echo "MINI_AGENT_GIT_NATIVE_SOURCE_ROOT=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"
-          } >> "$GITHUB_ENV"
-
-      - name: Upload target Git bundle
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: musl-git-${{ matrix.target }}
-          path: ${{ env.MINI_AGENT_GIT_RUNTIME_BUNDLE }}
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-      - name: Upload verified native Git sources
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: native-git-sources-${{ matrix.target }}
-          path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  build-static:
-    name: ${{ matrix.target }}-static
-    needs: [verify-tag, package-metadata, musl-git]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: "1.96.0"
-
-      - name: Install cross
-        uses: taiki-e/install-action@91ddec75689c4c78665b598d188dc821c5a43e5c # v2.85.9
-        with:
-          tool: cross@0.2.5
-
-      # Cross needs an x86-64 host. Only the Alpine C toolchain runs on
-      # the target architecture. Bind the transferred bundle to its record
-      # when generating notices, before either Cargo invocation.
-      - name: Download target Git bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: musl-git-${{ matrix.target }}
-          path: target/git-runtime-payloads/${{ matrix.target }}
-
-      - name: Download matching native sources
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: native-git-sources-${{ matrix.target }}
-          path: ${{ runner.temp }}/native-git-sources-${{ matrix.target }}
-
-      - name: Restore bundle modes and select native record
-        shell: bash
-        run: |
-          relative="target/git-runtime-payloads/${{ matrix.target }}"
-          chmod 700 "$relative" "$relative/git" "$relative/git-remote-http" "$relative/git-remote-https"
-          chmod 600 "$relative/bundle.manifest"
-          {
-            echo "MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative"
-            echo "MINI_AGENT_GIT_NATIVE_RECORD=$RUNNER_TEMP/native-git-sources-${{ matrix.target }}/native-components.json"
-          } >> "$GITHUB_ENV"
-
-      - name: Generate third-party license inventories
-        run: |
-          cargo fetch --locked
-          python3 scripts/third_party_licenses.py generate \
-            --target ${{ matrix.target }} \
-            --output target/third-party/full/THIRD_PARTY_LICENSES
-          python3 scripts/third_party_licenses.py generate \
-            --target ${{ matrix.target }} \
-            --no-default-features \
-            --output target/third-party/lite/THIRD_PARTY_LICENSES
-
-      - name: Build static binary (${{ matrix.target }})
-        run: cross build --locked --release --target ${{ matrix.target }}
-
-      - name: Package and validate
-        run: |
-          archive="${CANONICAL_BINARY}-${{ matrix.target }}.tar.gz"
-          python3 scripts/package-release-binary.py \
-            --binary "target/${{ matrix.target }}/release/$CANONICAL_BINARY" \
-            --archive "$archive" \
-            --executable-name "$CANONICAL_BINARY" \
-            --third-party-licenses "target/third-party/full/THIRD_PARTY_LICENSES"
-          smoke_dir="$(mktemp -d)"
-          tar xzf "$archive" -C "$smoke_dir"
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            file "$smoke_dir/$CANONICAL_BINARY" | grep -Fq -- "ARM aarch64"
-            readelf -l "$smoke_dir/$CANONICAL_BINARY" > "$smoke_dir/program-headers"
-            if grep -Fq -- "INTERP" "$smoke_dir/program-headers"; then
-              echo "ERROR: ARM64 musl artifact is dynamically linked"
-              exit 1
-            fi
-          else
-            "$smoke_dir/$CANONICAL_BINARY" --version | grep -Fq -- "$CANONICAL_BINARY "
-          fi
-          rm -rf "$smoke_dir"
-
-      - name: Build static lite binary (${{ matrix.target }})
-        run: cross build --locked --release --no-default-features --target ${{ matrix.target }}
-
-      - name: Package and validate lite
-        run: |
-          archive="${CANONICAL_BINARY}-lite-${{ matrix.target }}.tar.gz"
-          python3 scripts/package-release-binary.py \
-            --binary "target/${{ matrix.target }}/release/$CANONICAL_BINARY" \
-            --archive "$archive" \
-            --executable-name "$CANONICAL_BINARY" \
-            --third-party-licenses "target/third-party/lite/THIRD_PARTY_LICENSES"
-          smoke_dir="$(mktemp -d)"
-          tar xzf "$archive" -C "$smoke_dir"
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            file "$smoke_dir/$CANONICAL_BINARY" | grep -Fq -- "ARM aarch64"
-            readelf -l "$smoke_dir/$CANONICAL_BINARY" > "$smoke_dir/program-headers"
-            if grep -Fq -- "INTERP" "$smoke_dir/program-headers"; then
-              echo "ERROR: ARM64 musl artifact is dynamically linked"
-              exit 1
-            fi
-          else
-            "$smoke_dir/$CANONICAL_BINARY" --version | grep -Fq -- "$CANONICAL_BINARY "
-          fi
-          rm -rf "$smoke_dir"
-
-      - name: Upload archives
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: archives-${{ matrix.target }}
-          path: |
-            ${{ env.CANONICAL_BINARY }}-${{ matrix.target }}.tar.gz
-            ${{ env.CANONICAL_BINARY }}-lite-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  build-windows:
-    name: ${{ matrix.target }}
-    needs: [verify-tag, package-metadata]
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            runner: windows-latest
-          - target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Prepare guarded Git runtime
-        uses: ./.github/actions/prepare-git-runtime
-        with:
-          target: ${{ matrix.target }}
-          collect-sources: "true"
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: "1.96.0"
-          target: ${{ matrix.target }}
-
-      - name: Generate third-party license inventories
-        run: |
-          cargo fetch --locked
-          python3 scripts/third_party_licenses.py generate \
-            --target ${{ matrix.target }} \
-            --output target/third-party/full/THIRD_PARTY_LICENSES
-          python3 scripts/third_party_licenses.py generate \
-            --target ${{ matrix.target }} \
-            --no-default-features \
-            --output target/third-party/lite/THIRD_PARTY_LICENSES
-
-      - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
-
-      - name: Package and smoke binary
-        run: |
-          archive="${CANONICAL_BINARY}-${{ matrix.target }}.tar.gz"
-          python3 scripts/package-release-binary.py \
-            --binary "target/${{ matrix.target }}/release/${CANONICAL_BINARY}.exe" \
-            --archive "$archive" \
-            --executable-name "${CANONICAL_BINARY}.exe" \
-            --third-party-licenses "target/third-party/full/THIRD_PARTY_LICENSES"
-          smoke_dir="$(mktemp -d)"
-          tar xzf "$archive" -C "$smoke_dir"
-          "$smoke_dir/${CANONICAL_BINARY}.exe" --version | grep -Fq -- "$CANONICAL_BINARY "
-          rm -rf "$smoke_dir"
-
-      - name: Build lite
-        run: cargo build --locked --release --no-default-features --target ${{ matrix.target }}
-
-      - name: Package and smoke lite binary
-        run: |
-          archive="${CANONICAL_BINARY}-lite-${{ matrix.target }}.tar.gz"
-          python3 scripts/package-release-binary.py \
-            --binary "target/${{ matrix.target }}/release/${CANONICAL_BINARY}.exe" \
-            --archive "$archive" \
-            --executable-name "${CANONICAL_BINARY}.exe" \
-            --third-party-licenses "target/third-party/lite/THIRD_PARTY_LICENSES"
-          smoke_dir="$(mktemp -d)"
-          tar xzf "$archive" -C "$smoke_dir"
-          "$smoke_dir/${CANONICAL_BINARY}.exe" --version | grep -Fq -- "$CANONICAL_BINARY "
-          rm -rf "$smoke_dir"
-
-      - name: Upload archives
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: archives-${{ matrix.target }}
-          path: |
-            ${{ env.CANONICAL_BINARY }}-${{ matrix.target }}.tar.gz
-            ${{ env.CANONICAL_BINARY }}-lite-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-      - name: Upload verified native Git sources
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: native-git-sources-${{ matrix.target }}
-          path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  corresponding-source:
-    name: Corresponding Source
-    needs: [verify-tag, package-metadata, musl-git, build-windows]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: "1.96.0"
-
-      - name: Set up pinned Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: editors/vscode/.nvmrc
-
-      - name: Install and verify pinned npm
-        working-directory: editors/vscode
-        run: |
-          npm install --global "$(node --print "require('./package.json').packageManager")"
-          test "npm@$(npm --version)" = "$(node --print "require('./package.json').packageManager")"
-
-      - name: Download verified native Git sources
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: native-git-sources-*
-          path: native-git-sources
-
-      - name: Assemble and validate Corresponding Source
-        shell: bash
-        run: |
-          set -euo pipefail
-          records=()
-          for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            record="native-git-sources/native-git-sources-$target/native-components.json"
-            test -s "$record"
-            records+=(--native-record "$record")
-          done
-          bash scripts/package-corresponding-source.sh "$GITHUB_REF_NAME" . HEAD "${records[@]}"
-
-      - name: Upload Corresponding Source
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: corresponding-source
-          path: ${{ env.CANONICAL_BINARY }}-${{ github.ref_name }}-source.tar.gz
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  inventory-resolution:
-    needs: package-metadata
-    runs-on: ubuntu-latest
-    outputs:
-      digests: ${{ steps.resolve.outputs.digests }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: "1.96.0"
-
-      - name: Fetch locked crate metadata
-        run: cargo fetch --locked
-
-      - name: Resolve locked archive inventories independently of the builders
-        id: resolve
-        shell: bash
-        run: |
-          digests=$(python3 scripts/release_artifacts.py inventory-digests \
-            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-            x86_64-apple-darwin aarch64-apple-darwin \
-            x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
-            x86_64-pc-windows-msvc aarch64-pc-windows-msvc)
-          echo "digests=$digests" >> "$GITHUB_OUTPUT"
-
-  archive-smoke:
-    name: Smoke ${{ matrix.target }} archives
-    needs: [package-metadata, inventory-resolution, build, build-static, build-windows]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            executable: mini-agent
-            js_expectation: "yes"
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            executable: mini-agent
-            js_expectation: "yes"
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            executable: mini-agent
-            js_expectation: "unavailable"
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            executable: mini-agent
-            js_expectation: "yes"
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            executable: mini-agent
-            js_expectation: "yes"
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            executable: mini-agent
-            js_expectation: "yes"
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            executable: mini-agent.exe
-            js_expectation: "yes"
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            executable: mini-agent.exe
-            js_expectation: "yes"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Prepare Linux worker containment
-        if: runner.os == 'Linux'
-        run: |
-          bash scripts/install-ci-bubblewrap.sh
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-
-      - name: Download exact private archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: archives-${{ matrix.target }}
-          path: smoke-input
-
-      - name: Smoke exact full and lite archives
-        env:
-          RELEASE_VERSION: ${{ needs.package-metadata.outputs.version }}
-          RELEASE_TARGET: ${{ matrix.target }}
-          RELEASE_EXECUTABLE: ${{ matrix.executable }}
-          JS_EXPECTATION: ${{ matrix.js_expectation }}
-          FULL_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['default'] }}
-          LITE_DIGEST: ${{ fromJSON(needs.inventory-resolution.outputs.digests)[matrix.target]['no-default'] }}
-        run: |
-          python3 scripts/release_artifacts.py smoke \
-            --archive "smoke-input/mini-agent-$RELEASE_TARGET.tar.gz" \
-            --executable-name "$RELEASE_EXECUTABLE" \
-            --expected-version "$RELEASE_VERSION" \
-            --expect-js "$JS_EXPECTATION" \
-            --inventory-target "$RELEASE_TARGET" \
-            --inventory-features default \
-            --expected-inventory-digest "$FULL_DIGEST"
-          python3 scripts/release_artifacts.py smoke \
-            --archive "smoke-input/mini-agent-lite-$RELEASE_TARGET.tar.gz" \
-            --executable-name "$RELEASE_EXECUTABLE" \
-            --expected-version "$RELEASE_VERSION" \
-            --expect-js no \
-            --inventory-target "$RELEASE_TARGET" \
-            --inventory-features no-default \
-            --expected-inventory-digest "$LITE_DIGEST"
-
-  checksums:
-    name: SHA256SUMS
-    needs: [archive-smoke, corresponding-source]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download all archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: archives-*
-          path: private-artifacts
-
-      - name: Download Corresponding Source
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: corresponding-source
-          path: private-artifacts/corresponding-source
-
-      - name: Verify expected archive set
-        run: |
-          expected=(
-            mini-agent-x86_64-unknown-linux-gnu.tar.gz
-            mini-agent-aarch64-unknown-linux-gnu.tar.gz
-            mini-agent-x86_64-apple-darwin.tar.gz
-            mini-agent-aarch64-apple-darwin.tar.gz
-            mini-agent-x86_64-unknown-linux-musl.tar.gz
-            mini-agent-aarch64-unknown-linux-musl.tar.gz
-            mini-agent-x86_64-pc-windows-msvc.tar.gz
-            mini-agent-aarch64-pc-windows-msvc.tar.gz
-            mini-agent-lite-x86_64-unknown-linux-gnu.tar.gz
-            mini-agent-lite-aarch64-unknown-linux-gnu.tar.gz
-            mini-agent-lite-x86_64-apple-darwin.tar.gz
-            mini-agent-lite-aarch64-apple-darwin.tar.gz
-            mini-agent-lite-x86_64-unknown-linux-musl.tar.gz
-            mini-agent-lite-aarch64-unknown-linux-musl.tar.gz
-            mini-agent-lite-x86_64-pc-windows-msvc.tar.gz
-            mini-agent-lite-aarch64-pc-windows-msvc.tar.gz
-            "mini-agent-${GITHUB_REF_NAME}-source.tar.gz"
-          )
-          printf '%s\n' "${expected[@]}" > expected-archives.txt
-          python3 scripts/release_artifacts.py validate-set \
-            --root private-artifacts \
-            --expected-file expected-archives.txt
-
-      - name: Generate SHA256SUMS
-        run: |
-          python3 scripts/release_artifacts.py manifest \
-            --root private-artifacts \
-            --expected-file expected-archives.txt \
-            --manifest SHA256SUMS
-
-      - name: Upload checksums
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: checksums
-          path: SHA256SUMS
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  vscode-vsix:
-    name: VSIX ${{ matrix.vscode-target }}
-    needs: [package-metadata, build, build-windows]
-    runs-on: ${{ matrix.os }}
-    env:
-      RELEASE_VERSION: ${{ needs.package-metadata.outputs.version }}
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            rust-target: x86_64-unknown-linux-gnu
-            vscode-target: linux-x64
-          - os: ubuntu-24.04-arm
-            rust-target: aarch64-unknown-linux-gnu
-            vscode-target: linux-arm64
-          - os: macos-15-intel
-            rust-target: x86_64-apple-darwin
-            vscode-target: darwin-x64
-          - os: macos-latest
-            rust-target: aarch64-apple-darwin
-            vscode-target: darwin-arm64
-          - os: windows-latest
-            rust-target: x86_64-pc-windows-msvc
-            vscode-target: win32-x64
-          - os: windows-11-arm
-            rust-target: aarch64-pc-windows-msvc
-            vscode-target: win32-arm64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up pinned Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: editors/vscode/.nvmrc
-          cache: npm
-          cache-dependency-path: editors/vscode/package-lock.json
-
-      - name: Install and verify pinned npm
-        working-directory: editors/vscode
-        run: |
-          npm install --global "$(node --print "require('./package.json').packageManager")"
-          test "npm@$(npm --version)" = "$(node --print "require('./package.json').packageManager")"
-
-      - name: Download native release binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: archives-${{ matrix.rust-target }}
-          path: release-input
-
-      - name: Populate matching extension binary
-        env:
-          RUST_TARGET: ${{ matrix.rust-target }}
-          VSCODE_TARGET: ${{ matrix.vscode-target }}
-        run: |
-          mkdir -p "editors/vscode/bin/$VSCODE_TARGET"
-          BINARY_NAME="$CANONICAL_BINARY"
-          if [[ "$VSCODE_TARGET" == win32-* ]]; then
-            BINARY_NAME="${CANONICAL_BINARY}.exe"
-          fi
-          tar -xzf "release-input/mini-agent-$RUST_TARGET.tar.gz" \
-            -C "editors/vscode/bin/$VSCODE_TARGET" "$BINARY_NAME" THIRD_PARTY_LICENSES
-
-      - name: Install locked extension dependencies
-        working-directory: editors/vscode
-        run: npm ci --no-audit --no-fund
-
-      - name: Test and package candidate
-        working-directory: editors/vscode
-        env:
-          VSCODE_TARGET: ${{ matrix.vscode-target }}
-        run: |
-          npm run typecheck
-          npm run lint
-          npm test
-          npm run "package:$VSCODE_TARGET"
-          npm run sbom
-          mv dist/mini-agent-vscode.cdx.json \
-            "dist/mini-agent-$RELEASE_VERSION-$VSCODE_TARGET.cdx.json"
-
-      - name: Install candidate into clean VS Code
-        working-directory: editors/vscode
-        env:
-          VSCODE_TARGET: ${{ matrix.vscode-target }}
-        run: |
-          if [[ "$VSCODE_TARGET" == linux-* ]]; then
-            xvfb-run -a node scripts/run-integration-tests.mjs \
-              "dist/mini-agent-$RELEASE_VERSION-$VSCODE_TARGET.vsix" \
-              "$VSCODE_TARGET"
-          else
-            node scripts/run-integration-tests.mjs \
-              "dist/mini-agent-$RELEASE_VERSION-$VSCODE_TARGET.vsix" \
-              "$VSCODE_TARGET"
-          fi
-
-      - name: Upload native candidate
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: vsix-${{ matrix.vscode-target }}
-          path: |
-            editors/vscode/dist/mini-agent-${{ env.RELEASE_VERSION }}-${{ matrix.vscode-target }}.vsix
-            editors/vscode/dist/mini-agent-${{ env.RELEASE_VERSION }}-${{ matrix.vscode-target }}.cdx.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  vscode-candidates:
-    name: Assemble VSIX candidates
-    needs: [package-metadata, vscode-vsix]
-    runs-on: ubuntu-latest
-    env:
-      RELEASE_VERSION: ${{ needs.package-metadata.outputs.version }}
-    steps:
-      - name: Download native candidates
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: vsix-*
-          merge-multiple: true
-
-      - name: Verify candidate set and checksums
-        run: |
-          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64; do
-            test -f "mini-agent-$RELEASE_VERSION-$target.vsix"
-            test -f "mini-agent-$RELEASE_VERSION-$target.cdx.json"
-          done
-          test "$(find . -maxdepth 1 -name '*.vsix' | wc -l)" -eq 6
-          sha256sum -- *.vsix *.cdx.json | LC_ALL=C sort -k2 > VSIX_SHA256SUMS
-
-      - name: Upload side-loadable candidate set
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: vscode-candidates
-          path: |
-            *.vsix
-            *.cdx.json
-            VSIX_SHA256SUMS
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  windows-msi:
-    name: Windows MSI ${{ matrix.msi-arch }}
-    needs: [build-windows, vscode-vsix]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            msi-arch: x64
-            rust-target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            msi-arch: arm64
-            rust-target: aarch64-pc-windows-msvc
-    env:
-      MSI_ARCH: ${{ matrix.msi-arch }}
-      RUST_TARGET: ${{ matrix.rust-target }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download Windows binary archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: archives-${{ matrix.rust-target }}
-          path: msi-input
-
-      - name: Download Windows VSIX
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: vsix-win32-${{ matrix.msi-arch }}
-          path: msi-input
-
-      - name: Validate MSI policy
-        run: python3 scripts/check_windows_msi.py
-
-      - name: Build MSI with pinned WiX
-        shell: pwsh
-        run: |
-          tar.exe -xzf "msi-input/mini-agent-$env:RUST_TARGET.tar.gz" -C msi-input
-          $productVersion = ($env:GITHUB_REF_NAME.TrimStart('v') -split '-')[0]
-          $binary = (Resolve-Path msi-input/mini-agent.exe).Path
-          $vsixCandidates = @(Get-ChildItem "msi-input/mini-agent-*-win32-$env:MSI_ARCH.vsix")
-          if ($vsixCandidates.Count -ne 1) {
-            throw "Expected exactly one win32-$env:MSI_ARCH VSIX, found $($vsixCandidates.Count)"
-          }
-          $vsix = $vsixCandidates[0].FullName
-          $thirdPartyLicenses = (Resolve-Path msi-input/THIRD_PARTY_LICENSES).Path
-          dotnet build packaging/windows/installer.wixproj `
-            --configuration Release `
-            --output msi-output `
-            -p:ProductVersion=$productVersion `
-            -p:MsiArch=$env:MSI_ARCH `
-            -p:BinaryPath=$binary `
-            -p:VsixPath=$vsix `
-            -p:ThirdPartyLicensesPath=$thirdPartyLicenses
-          if ($LASTEXITCODE -ne 0) { throw "WiX build failed with exit code $LASTEXITCODE" }
-
-      - name: Quiet install, smoke, and uninstall
-        shell: pwsh
-        run: |
-          . ./packaging/windows/assert-msi-user-path.ps1
-          $msi = (Resolve-Path "msi-output/mini-agent-windows-$env:MSI_ARCH.msi").Path
-          $installLog = Join-Path $env:RUNNER_TEMP mini-agent-msi-install.log
-          $installResult = Start-Process msiexec.exe `
-            -ArgumentList "/i `"$msi`" /quiet /norestart /l*v `"$installLog`"" `
-            -Wait -PassThru
-          if ($installResult.ExitCode -ne 0) {
-            if (Test-Path $installLog) { Get-Content $installLog }
-            throw "MSI install failed with exit code $($installResult.ExitCode)"
-          }
-          $installed = Join-Path $env:LOCALAPPDATA 'Programs\mini-agent\mini-agent.exe'
-          if (-not (Test-Path $installed)) { throw "MSI did not install $installed" }
-          foreach ($document in @('LICENSE.txt', 'NOTICE.txt', 'SOURCE.md', 'THIRD_PARTY_LICENSES.txt')) {
-            $installedDocument = Join-Path (Split-Path $installed) $document
-            if (-not (Test-Path $installedDocument)) { throw "MSI did not install $installedDocument" }
-          }
-          $version = @(& $installed --version)
-          if ($LASTEXITCODE -ne 0 -or $version.Count -eq 0 -or $version[0] -notmatch '^mini-agent ') {
-            throw "installed MSI binary failed its version smoke"
-          }
-          & $installed --print-config | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            throw "installed MSI binary failed its startup/configuration smoke"
-          }
-          Assert-MsiUserPath -Installed $installed
-          $uninstallResult = Start-Process msiexec.exe `
-            -ArgumentList "/x `"$msi`" /quiet /norestart" `
-            -Wait -PassThru
-          if ($uninstallResult.ExitCode -ne 0) {
-            throw "MSI uninstall failed with exit code $($uninstallResult.ExitCode)"
-          }
-          if (Test-Path $installed) { throw "MSI uninstall left the installed binary behind" }
-          Assert-MsiUserPath -Installed $installed -Uninstalled
-
-      - name: Upload Windows installer
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-msi-${{ matrix.msi-arch }}
-          path: msi-output/mini-agent-windows-${{ matrix.msi-arch }}.msi
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  windows-installer:
-    name: Assemble Windows installers
-    needs: [windows-msi]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download MSI packages
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: windows-msi-*
-          merge-multiple: true
-          path: msi-set
-
-      - name: Generate the shared MSI checksum manifest
-        working-directory: msi-set
-        run: |
-          test "$(find . -maxdepth 1 -name '*.msi' | wc -l)" -eq 2
-          test -f mini-agent-windows-x64.msi
-          test -f mini-agent-windows-arm64.msi
-          sha256sum mini-agent-windows-arm64.msi mini-agent-windows-x64.msi > MSI_SHA256SUMS
-
-      - name: Upload Windows installers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-installer
-          path: |
-            msi-set/mini-agent-windows-x64.msi
-            msi-set/mini-agent-windows-arm64.msi
-            msi-set/MSI_SHA256SUMS
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
   publish-release:
     name: Publish GitHub release
-    needs: [verify-ci, package-metadata, archive-smoke, corresponding-source, checksums, vscode-candidates, windows-installer]
+    needs: [verify-tag, promote, candidate, verify-ci]
+    # A failed or cancelled candidate never reaches publication: either a
+    # promoted set or a successful candidate build is required, and so is CI.
+    if: ${{ !cancelled() && needs.verify-tag.result == 'success' && needs.verify-ci.result == 'success' && ((needs.promote.result == 'success' && needs.promote.outputs.promoted == 'true') || needs.candidate.result == 'success') }}
     # The release environment admits only selected v* tags. Repository
     # administrators may add required reviewers as a separate human gate.
     environment: release
@@ -983,118 +135,26 @@ jobs:
       contents: write
       id-token: write
     env:
-      RELEASE_VERSION: ${{ needs.package-metadata.outputs.version }}
+      RELEASE_VERSION: ${{ needs.promote.outputs.promoted == 'true' && needs.promote.outputs.version || needs.candidate.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download all archives
+      - name: Download the release set
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: archives-*
-          path: private-publish/archive-set/archives
-
-      - name: Download Corresponding Source
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: corresponding-source
-          path: private-publish/archive-set/source
-
-      - name: Download checksums
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: checksums
-          path: private-publish/checksums
-
-      - name: Download VSIX candidates
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: vscode-candidates
-          path: private-publish/vscode
-
-      - name: Download Windows installer
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: windows-installer
-          path: private-publish/windows
+          name: release-set
+          path: private-publish
 
       - name: Verify complete release set
         run: |
-          expected=(
-            mini-agent-x86_64-unknown-linux-gnu.tar.gz
-            mini-agent-aarch64-unknown-linux-gnu.tar.gz
-            mini-agent-x86_64-apple-darwin.tar.gz
-            mini-agent-aarch64-apple-darwin.tar.gz
-            mini-agent-x86_64-unknown-linux-musl.tar.gz
-            mini-agent-aarch64-unknown-linux-musl.tar.gz
-            mini-agent-x86_64-pc-windows-msvc.tar.gz
-            mini-agent-aarch64-pc-windows-msvc.tar.gz
-            mini-agent-lite-x86_64-unknown-linux-gnu.tar.gz
-            mini-agent-lite-aarch64-unknown-linux-gnu.tar.gz
-            mini-agent-lite-x86_64-apple-darwin.tar.gz
-            mini-agent-lite-aarch64-apple-darwin.tar.gz
-            mini-agent-lite-x86_64-unknown-linux-musl.tar.gz
-            mini-agent-lite-aarch64-unknown-linux-musl.tar.gz
-            mini-agent-lite-x86_64-pc-windows-msvc.tar.gz
-            mini-agent-lite-aarch64-pc-windows-msvc.tar.gz
-            "mini-agent-${GITHUB_REF_NAME}-source.tar.gz"
-            SHA256SUMS
-            VSIX_SHA256SUMS
-            MSI_SHA256SUMS
-            mini-agent-windows-x64.msi
-            mini-agent-windows-arm64.msi
-            "mini-agent-${RELEASE_VERSION}-linux-x64.vsix"
-            "mini-agent-${RELEASE_VERSION}-linux-arm64.vsix"
-            "mini-agent-${RELEASE_VERSION}-darwin-x64.vsix"
-            "mini-agent-${RELEASE_VERSION}-darwin-arm64.vsix"
-            "mini-agent-${RELEASE_VERSION}-win32-x64.vsix"
-            "mini-agent-${RELEASE_VERSION}-win32-arm64.vsix"
-            "mini-agent-${RELEASE_VERSION}-linux-x64.cdx.json"
-            "mini-agent-${RELEASE_VERSION}-linux-arm64.cdx.json"
-            "mini-agent-${RELEASE_VERSION}-darwin-x64.cdx.json"
-            "mini-agent-${RELEASE_VERSION}-darwin-arm64.cdx.json"
-            "mini-agent-${RELEASE_VERSION}-win32-x64.cdx.json"
-            "mini-agent-${RELEASE_VERSION}-win32-arm64.cdx.json"
-          )
-          printf '%s\n' "${expected[@]}" > expected-release.txt
-          python3 scripts/release_artifacts.py validate-set \
+          if [ -z "$RELEASE_VERSION" ] || [ "$GITHUB_REF_NAME" != "v$RELEASE_VERSION" ]; then
+            echo "ERROR: tag $GITHUB_REF_NAME does not match release version '$RELEASE_VERSION'" >&2
+            exit 1
+          fi
+          python3 scripts/release_artifacts.py verify-release-set \
             --root private-publish \
-            --expected-file expected-release.txt
-
-          expected_archives=(
-            mini-agent-x86_64-unknown-linux-gnu.tar.gz
-            mini-agent-aarch64-unknown-linux-gnu.tar.gz
-            mini-agent-x86_64-apple-darwin.tar.gz
-            mini-agent-aarch64-apple-darwin.tar.gz
-            mini-agent-x86_64-unknown-linux-musl.tar.gz
-            mini-agent-aarch64-unknown-linux-musl.tar.gz
-            mini-agent-x86_64-pc-windows-msvc.tar.gz
-            mini-agent-aarch64-pc-windows-msvc.tar.gz
-            mini-agent-lite-x86_64-unknown-linux-gnu.tar.gz
-            mini-agent-lite-aarch64-unknown-linux-gnu.tar.gz
-            mini-agent-lite-x86_64-apple-darwin.tar.gz
-            mini-agent-lite-aarch64-apple-darwin.tar.gz
-            mini-agent-lite-x86_64-unknown-linux-musl.tar.gz
-            mini-agent-lite-aarch64-unknown-linux-musl.tar.gz
-            mini-agent-lite-x86_64-pc-windows-msvc.tar.gz
-            mini-agent-lite-aarch64-pc-windows-msvc.tar.gz
-            "mini-agent-${GITHUB_REF_NAME}-source.tar.gz"
-          )
-          printf '%s\n' "${expected_archives[@]}" > expected-archives.txt
-          python3 scripts/release_artifacts.py verify \
-            --root private-publish/archive-set \
-            --expected-file expected-archives.txt \
-            --manifest private-publish/checksums/SHA256SUMS
-
-          printf '%s\n' "${expected[@]}" | grep -E '\.(vsix|cdx\.json)$' > expected-vscode.txt
-          printf '%s\n' "${expected[@]}" | grep -E '\.msi$' > expected-msi.txt
-          python3 scripts/release_artifacts.py verify \
-            --root private-publish/vscode \
-            --expected-file expected-vscode.txt \
-            --manifest private-publish/vscode/VSIX_SHA256SUMS
-          python3 scripts/release_artifacts.py verify \
-            --root private-publish/windows \
-            --expected-file expected-msi.txt \
-            --manifest private-publish/windows/MSI_SHA256SUMS
+            --tag "$GITHUB_REF_NAME" \
+            --version "$RELEASE_VERSION"
 
       - name: Attest complete release candidate
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

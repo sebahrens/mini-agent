@@ -6,7 +6,7 @@ The complete corresponding source for version 1.12.5 is the `v1.12.5` tree at
 ship `mini-agent-v1.12.5-source.tar.gz` beside the VSIX on the GitHub release.
 
 Build instructions and the exact Rust toolchain are recorded in
-`.github/workflows/release.yml`; VSIX assembly is performed by
+`.github/workflows/release-candidate.yml` and `.github/workflows/release.yml`; VSIX assembly is performed by
 `editors/vscode/scripts/package-target.mjs` and the same release workflow.
 
 ## npm dependencies bundled into `dist/extension.js`

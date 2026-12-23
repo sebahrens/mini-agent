@@ -17,9 +17,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            shutil.copy(REPOSITORY / ".github/workflows/release.yml", workflow)
+            shutil.copy(REPOSITORY / ".github/workflows/release-candidate.yml", workflow)
             shutil.copy(REPOSITORY / ".github/workflows/ci.yml", workflow.parent / "ci.yml")
             source = root / "packaging/windows/mini-agent.wxs"
             source.write_text(
@@ -38,9 +38,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            text = (REPOSITORY / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            text = (REPOSITORY / ".github/workflows/release-candidate.yml").read_text(encoding="utf-8")
             workflow.write_text(text.replace("msiexec.exe", "disabled-installer", 1), encoding="utf-8")
             shutil.copy(REPOSITORY / ".github/workflows/ci.yml", workflow.parent / "ci.yml")
 
@@ -54,12 +54,12 @@ class WindowsMsiPolicyTests(unittest.TestCase):
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
             workflows = root / ".github/workflows"
             workflows.mkdir(parents=True)
-            for workflow in ("ci.yml", "release.yml"):
+            for workflow in ("ci.yml", "release-candidate.yml"):
                 shutil.copy(REPOSITORY / ".github/workflows" / workflow, workflows)
 
             for name, command, expected in (
                 ("ci.yml", "Assert-MsiUserPath -Installed $installed -Uninstalled", "CI"),
-                ("release.yml", "Assert-MsiUserPath -Installed $installed\n", "release"),
+                ("release-candidate.yml", "Assert-MsiUserPath -Installed $installed\n", "release"),
             ):
                 with self.subTest(workflow=name):
                     workflow = workflows / name
@@ -76,9 +76,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            shutil.copy(REPOSITORY / ".github/workflows/release.yml", workflow)
+            shutil.copy(REPOSITORY / ".github/workflows/release-candidate.yml", workflow)
             shutil.copy(REPOSITORY / ".github/workflows/ci.yml", workflow.parent / "ci.yml")
             source = root / "packaging/windows/mini-agent.wxs"
             source.write_text(
@@ -101,9 +101,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            text = (REPOSITORY / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            text = (REPOSITORY / ".github/workflows/release-candidate.yml").read_text(encoding="utf-8")
             self.assertIn("vscode-target: win32-arm64", text)
             self.assertIn("-eq 6", text)
             workflow.write_text(text.replace("msi-arch: arm64", "msi-arch: removed", 1), encoding="utf-8")
@@ -117,9 +117,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            text = (REPOSITORY / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            text = (REPOSITORY / ".github/workflows/release-candidate.yml").read_text(encoding="utf-8")
             workflow.write_text(text.replace("-Wait -PassThru", "-PassThru", 1), encoding="utf-8")
             shutil.copy(REPOSITORY / ".github/workflows/ci.yml", workflow.parent / "ci.yml")
 
@@ -131,9 +131,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            text = (REPOSITORY / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            text = (REPOSITORY / ".github/workflows/release-candidate.yml").read_text(encoding="utf-8")
             workflow.write_text(
                 text.replace("& $installed --print-config", "# startup smoke removed", 1),
                 encoding="utf-8",
@@ -148,9 +148,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            text = (REPOSITORY / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            text = (REPOSITORY / ".github/workflows/release-candidate.yml").read_text(encoding="utf-8")
             workflow.write_text(
                 text.replace(" `\n            -p:ThirdPartyLicensesPath=$thirdPartyLicenses", "", 1),
                 encoding="utf-8",
@@ -187,9 +187,9 @@ class WindowsMsiPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(REPOSITORY / "packaging/windows", root / "packaging/windows")
-            workflow = root / ".github/workflows/release.yml"
+            workflow = root / ".github/workflows/release-candidate.yml"
             workflow.parent.mkdir(parents=True)
-            shutil.copy(REPOSITORY / ".github/workflows/release.yml", workflow)
+            shutil.copy(REPOSITORY / ".github/workflows/release-candidate.yml", workflow)
             shutil.copy(REPOSITORY / ".github/workflows/ci.yml", workflow.parent / "ci.yml")
             source = root / "packaging/windows/mini-agent.wxs"
             source.write_text(

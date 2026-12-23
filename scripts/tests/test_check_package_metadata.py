@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -160,7 +161,10 @@ class ReleaseWorkflowValidationTests(unittest.TestCase):
     def test_only_reviewed_same_source_git_composite_is_allowlisted(self) -> None:
         self.assertEqual(
             CHECK_PACKAGE_METADATA.RELEASE_ACTION_PIN_ALLOWLIST,
-            frozenset({"./.github/actions/prepare-git-runtime"}),
+            frozenset({
+                "./.github/actions/prepare-git-runtime",
+                "./.github/workflows/release-candidate.yml",
+            }),
         )
         self.assertEqual([], CHECK_PACKAGE_METADATA.validate_release_action_pins(
             "steps:\n  - uses: ./.github/actions/prepare-git-runtime\n"
@@ -577,16 +581,20 @@ steps:
 
     def test_checked_in_workflow_matches_canonical_binary(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
 
         self.assertEqual(
             [], CHECK_PACKAGE_METADATA.validate_workflow(workflow, "mini-agent")
         )
+        release = (
+            SCRIPT.parents[1] / ".github/workflows/release.yml"
+        ).read_text(encoding="utf-8")
+        self.assertEqual([], CHECK_PACKAGE_METADATA.validate_release_workflow(release))
 
     def test_release_workflow_neutralizes_setup_rust_warning_denial(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace('  RUSTFLAGS: ""\n', "", 1)
 
@@ -596,7 +604,7 @@ steps:
 
     def test_release_full_archives_reject_unsupported_all_features(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace(
             "build --locked --release --target",
@@ -610,11 +618,10 @@ steps:
 
     def test_release_builds_must_pass_locked(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         for command in (
-            "run: cargo build --locked --release --target",
-            "run: cargo build --locked --release --no-default-features --target",
+            'run: cargo build --locked --release ${FEATURE_FLAGS:+"$FEATURE_FLAGS"} --target',
             "run: cross build --locked --release --target",
             "run: cross build --locked --release --no-default-features --target",
         ):
@@ -632,7 +639,7 @@ steps:
 
     def test_release_version_is_read_once_from_cargo_manifest(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
 
         self.assertEqual(
@@ -683,7 +690,7 @@ steps:
             "--notes-file release-notes.md", "--generate-notes", 1
         )
 
-        errors = CHECK_PACKAGE_METADATA.validate_workflow(workflow, "mini-agent")
+        errors = CHECK_PACKAGE_METADATA.validate_release_workflow(workflow)
 
         self.assertTrue(any("CHANGELOG section" in error for error in errors))
 
@@ -697,18 +704,18 @@ steps:
             "      - uses: actions/checkout@", "      - uses: removed/checkout@", 1
         )
 
-        errors = CHECK_PACKAGE_METADATA.validate_workflow(
-            prefix + publish_job, "mini-agent"
+        errors = CHECK_PACKAGE_METADATA.validate_release_workflow(
+            prefix + publish_job
         )
 
         self.assertTrue(any("CHANGELOG section" in error for error in errors))
 
     def test_release_requires_vendored_corresponding_source(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace(
-            'bash scripts/package-corresponding-source.sh "$GITHUB_REF_NAME" . HEAD',
+            'bash scripts/package-corresponding-source.sh "$RELEASE_TAG" . HEAD --allow-pretag-release',
             "true",
             1,
         )
@@ -751,7 +758,7 @@ steps:
 
     def test_release_requires_gpl_binary_packager_for_every_archive(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace(
             "python3 scripts/package-release-binary.py \\",
@@ -767,7 +774,7 @@ steps:
 
     def test_release_requires_native_archive_smoke_before_checksums(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         mutations = (
             ("release_artifacts.py inventory-digests", "release_artifacts.py skip"),
@@ -782,8 +789,12 @@ steps:
                 "true # skipped user namespace enablement",
             ),
             (
-                "needs: [archive-smoke, corresponding-source]",
-                "needs: [build, build-static, build-windows, corresponding-source]",
+                "needs: [package-metadata, archive-smoke, corresponding-source]",
+                "needs: [package-metadata, build, build-static, build-windows, corresponding-source]",
+            ),
+            (
+                "          - os: macos-15-intel\n            target: x86_64-apple-darwin",
+                "          - os: macos-latest\n            target: x86_64-apple-darwin",
             ),
         )
         for old, new in mutations:
@@ -794,7 +805,7 @@ steps:
 
     def test_release_requires_vsix_packaging_through_npm(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace(
             'npm run "package:$VSCODE_TARGET"',
@@ -808,7 +819,7 @@ steps:
 
     def test_release_requires_vsix_to_extract_only_the_executable(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace(
             '-C "editors/vscode/bin/$VSCODE_TARGET" "$BINARY_NAME"',
@@ -825,8 +836,7 @@ steps:
             SCRIPT.parents[1] / ".github/workflows/release.yml"
         ).read_text(encoding="utf-8")
         mutations = (
-            ("python3 scripts/release_artifacts.py manifest \\", "sha256sum *.tar.gz"),
-            ("python3 scripts/release_artifacts.py verify \\", "true # skipped verify"),
+            ("python3 scripts/release_artifacts.py verify-release-set \\", "true # skipped verify"),
             ('gh release create "$tag"', 'gh release upload "$tag"'),
             ("release_flags=(--draft --verify-tag)", "release_flags=()"),
             (
@@ -842,15 +852,47 @@ steps:
                 'gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false',
                 "true # left as draft",
             ),
+            ("name: release-set", "name: other-set"),
         )
+        # Permissions also appear on earlier jobs; mutate only the publishing job.
+        cut = workflow.index("\n  publish-release:")
+        prefix, publish = workflow[:cut], workflow[cut:]
         for old, new in mutations:
+            with self.subTest(fragment=old):
+                self.assertIn(old, publish)
+                modified = prefix + publish.replace(old, new, 1)
+                errors = CHECK_PACKAGE_METADATA.validate_release_workflow(modified)
+                self.assertTrue(
+                    any("complete release set" in error or "atomic publication" in error for error in errors),
+                    errors,
+                )
+
+    def test_release_publication_never_ships_the_candidate_manifest(self) -> None:
+        workflow = (
+            SCRIPT.parents[1] / ".github/workflows/release.yml"
+        ).read_text(encoding="utf-8")
+        modified = workflow.replace(
+            "private-publish/**/*", "private-publish/**/* candidate-manifest.json", 1
+        )
+        self.assertTrue(any(
+            "candidate manifest" in error
+            for error in CHECK_PACKAGE_METADATA.validate_release_workflow(modified)
+        ))
+
+    def test_candidate_checksums_require_strict_manifest_and_expected_names(self) -> None:
+        workflow = (
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
+        ).read_text(encoding="utf-8")
+        for old, new in (
+            ("python3 scripts/release_artifacts.py manifest \\", "sha256sum *.tar.gz"),
+            ("python3 scripts/release_artifacts.py expected-names \\", "true # own list"),
+            ("python3 scripts/release_artifacts.py validate-set \\", "true # skipped"),
+        ):
             with self.subTest(fragment=old):
                 modified = workflow.replace(old, new, 1)
                 errors = CHECK_PACKAGE_METADATA.validate_workflow(modified, "mini-agent")
-                self.assertTrue(
-                    any("private artifact" in error or "atomic publication" in error for error in errors),
-                    errors,
-                )
+                self.assertTrue(any("private artifact" in error or "expected-names" in error
+                                    or "release set" in error for error in errors), errors)
 
     def test_release_rejects_publication_before_draft_verification(self) -> None:
         workflow = (
@@ -862,13 +904,13 @@ steps:
         modified = modified.replace(publish, create, 1)
         modified = modified.replace("PUBLICATION_ORDER_PLACEHOLDER", publish, 1)
 
-        errors = CHECK_PACKAGE_METADATA.validate_workflow(modified, "mini-agent")
+        errors = CHECK_PACKAGE_METADATA.validate_release_workflow(modified)
 
         self.assertTrue(any("atomic publication steps" in error for error in errors))
 
     def test_static_release_matrix_rejects_arm_cross_host(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace(
             "          - os: ubuntu-latest\n"
@@ -884,7 +926,7 @@ steps:
 
     def test_static_arm_release_archives_require_elf_validation(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         commands = (
             'file "$smoke_dir/$CANONICAL_BINARY" | grep -Fq -- "ARM aarch64"',
@@ -934,14 +976,14 @@ steps:
             'on:\n  workflow_dispatch: {}',
         )
 
-        errors = CHECK_PACKAGE_METADATA.validate_workflow(workflow, "mini-agent")
+        errors = CHECK_PACKAGE_METADATA.validate_release_workflow(workflow)
 
         self.assertTrue(any("tag pushes" in error for error in errors))
         self.assertTrue(any("manual dispatch" in error for error in errors))
 
     def test_missing_release_identity_gate_is_rejected(self) -> None:
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
         workflow = workflow.replace(
             '--release-tag "$RELEASE_TAG"',
@@ -952,35 +994,27 @@ steps:
 
         self.assertTrue(any("release identity" in error for error in errors))
 
-    def test_duplicate_expected_release_archive_is_rejected(self) -> None:
+    def test_release_set_names_live_in_one_helper_not_in_workflows(self) -> None:
+        sys.path.insert(0, str(SCRIPT.parent))
+        import release_artifacts  # noqa: PLC0415
+
+        names = release_artifacts.expected_release_names("v1.2.3", "1.2.3")
+        self.assertEqual(34, len(names))
+        self.assertEqual(len(names), len(set(names)))
         workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
         ).read_text(encoding="utf-8")
-        workflow = workflow.replace(
-            "mini-agent-lite-aarch64-unknown-linux-gnu.tar.gz",
-            "mini-agent-lite-x86_64-unknown-linux-gnu.tar.gz",
+        inline = workflow.replace(
+            "          python3 scripts/release_artifacts.py expected-names \\",
+            "          expected=(\n            mini-agent-x86_64-unknown-linux-gnu.tar.gz\n          )\n"
+            "          python3 scripts/release_artifacts.py expected-names \\",
             1,
         )
-
-        errors = CHECK_PACKAGE_METADATA.validate_workflow(workflow, "mini-agent")
-
-        self.assertTrue(any("duplicate entries" in error for error in errors))
-        self.assertTrue(any("invalid archive set" in error for error in errors))
-
-    def test_unexpected_release_archive_is_rejected(self) -> None:
-        workflow = (
-            SCRIPT.parents[1] / ".github/workflows/release.yml"
-        ).read_text(encoding="utf-8")
-        workflow = workflow.replace(
-            "mini-agent-lite-aarch64-unknown-linux-gnu.tar.gz",
-            "mini-agent-lite-riscv64-unknown-linux-gnu.tar.gz",
-            1,
-        )
-
-        errors = CHECK_PACKAGE_METADATA.validate_workflow(workflow, "mini-agent")
-
-        self.assertTrue(any("missing=" in error for error in errors))
-        self.assertTrue(any("unexpected=" in error for error in errors))
+        self.assertNotEqual(workflow, inline)
+        self.assertTrue(any(
+            "own expected archive list" in error
+            for error in CHECK_PACKAGE_METADATA.validate_workflow(inline, "mini-agent")
+        ))
 
     def test_tag_recipes_require_committed_metadata_before_tagging(self) -> None:
         justfile = (SCRIPT.parents[1] / "justfile").read_text(encoding="utf-8")
@@ -1009,6 +1043,25 @@ steps:
         self.assertLess(release.index("cargo test --locked"), release.index("git commit -am"))
         self.assertLess(release.index("cargo test --locked"), release.index("git push"))
         self.assertLess(release.index("cargo test --locked"), release.index("git tag -a"))
+
+
+def _evaluate_condition(condition: str, results: dict[str, str], promoted: str) -> bool:
+    """Evaluate the small GitHub expression subset used by release.yml job conditions."""
+    expression = condition.strip().removeprefix("${{").removesuffix("}}").strip()
+    expression = expression.replace("!cancelled()", "True")
+    expression = re.sub(
+        r"needs\.(verify-tag|verify-ci|promote|candidate)\.result == '(\w+)'",
+        lambda m: repr(results[m.group(1)] == m.group(2)),
+        expression,
+    )
+    expression = re.sub(
+        r"needs\.promote\.outputs\.promoted (==|!=) 'true'",
+        lambda m: repr((promoted == "true") == (m.group(1) == "==")),
+        expression,
+    )
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    assert re.fullmatch(r"[\sA-Za-z()]*", expression), expression
+    return bool(eval(expression, {"__builtins__": {}}, {"True": True, "False": False}))  # noqa: S307
 
 
 class ReleaseCiGateValidationTests(unittest.TestCase):
@@ -1064,17 +1117,17 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
         self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', tag_steps)
         self.assertIn("python3 scripts/verify_release_ci.py", steps)
 
-    def test_verify_ci_requires_only_ancestry_and_complete_candidate_sets(self) -> None:
-        required = ["verify-tag", "checksums", "vscode-candidates", "windows-installer"]
+    def test_verify_ci_requires_only_ancestry_and_the_candidate_path(self) -> None:
+        required = ["verify-tag", "promote", "candidate"]
         self.assertCountEqual(required, self.jobs["verify-ci"]["needs"])
-        current = "needs: [" + ", ".join(required) + "]"
+        current = "needs: [" + ", ".join(required) + "]\n    if:"
         invalid_needs = (
             [need for need in required if need != removed] for removed in required
         )
-        for needs in (*invalid_needs, [*required, "package-metadata"], [*required, "checksums"]):
+        for needs in (*invalid_needs, [*required, "package-metadata"], [*required, "promote"]):
             with self.subTest(needs=needs):
                 workflow = self.workflow.replace(
-                    current, "needs: [" + ", ".join(needs) + "]", 1
+                    current, "needs: [" + ", ".join(needs) + "]\n    if:", 1
                 )
                 self.assertNotEqual(self.workflow, workflow)
                 self.assertTrue(
@@ -1088,22 +1141,24 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
 
         self.assertTrue(any("verify-ci job" in error for error in errors))
 
-    def test_build_job_without_the_gate_is_rejected(self) -> None:
+    def test_promote_without_the_gate_is_rejected(self) -> None:
         workflow = self.workflow.replace(
-            "  package-metadata:\n    needs: verify-tag\n", "  package-metadata:\n", 1
+            "    name: Promote a verified release candidate\n    needs: verify-tag\n",
+            "    name: Promote a verified release candidate\n",
+            1,
         )
         self.assertNotEqual(self.workflow, workflow)
 
         errors = self.errors(workflow)
 
         self.assertTrue(
-            any("job package-metadata must depend on verify-tag" in error for error in errors)
+            any("job promote must depend on verify-tag" in error for error in errors)
         )
 
     def test_publish_release_without_direct_gate_or_environment_is_rejected(self) -> None:
         workflow = self.workflow.replace(
-            "needs: [verify-ci, package-metadata, archive-smoke,",
-            "needs: [package-metadata, archive-smoke,",
+            "needs: [verify-tag, promote, candidate, verify-ci]",
+            "needs: [verify-tag, promote, candidate]",
             1,
         ).replace("    environment: release\n", "", 1)
         self.assertNotEqual(self.workflow, workflow)
@@ -1114,25 +1169,86 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
         self.assertTrue(any("'release' environment" in error for error in errors))
         self.assertTrue(
             any("missing=" in error and "verify-ci" in error
-                for error in CHECK_PACKAGE_METADATA.validate_workflow(workflow, "mini-agent"))
+                for error in CHECK_PACKAGE_METADATA.validate_release_workflow(workflow))
         )
 
-    def test_job_that_runs_after_a_failed_gate_is_rejected(self) -> None:
-        workflow = self.workflow.replace(
-            "  checksums:\n", "  checksums:\n    if: always()\n", 1
-        )
+    def test_jobs_that_run_after_a_failed_gate_are_rejected(self) -> None:
+        for job, expected in (
+            ("promote", "promote must need only verify-tag"),
+            ("verify-ci", "verify-ci must depend exactly"),
+            ("publish-release", "publish-release must run only after CI"),
+            ("candidate", "candidate must need verify-tag and promote"),
+        ):
+            with self.subTest(job=job):
+                cut = self.workflow.index(f"\n  {job}:")
+                head, tail = self.workflow[:cut], self.workflow[cut:]
+                # Drop any existing condition and replace it by `always()`.
+                tail = re.sub(r"\n    if: .*", "", tail, count=1)
+                tail = tail.replace(f"  {job}:\n", f"  {job}:\n    if: always()\n", 1)
+                self.assertTrue(any(expected in error for error in self.errors(head + tail)))
 
-        errors = self.errors(workflow)
+    def test_conditions_never_publish_a_failed_or_cancelled_candidate(self) -> None:
+        candidate = self.jobs["candidate"]["if"]
+        verify = self.jobs["verify-ci"]["if"]
+        publish = self.jobs["publish-release"]["if"]
+        states = ("success", "failure", "cancelled", "skipped")
+        for tag in states:
+            for promote in states:
+                for promoted in ("true", "", "false"):
+                    for built in states:
+                        for ci in states:
+                            results = {
+                                "verify-tag": tag, "promote": promote,
+                                "candidate": built, "verify-ci": ci,
+                            }
+                            # `promoted` is only ever set by a successful promote job.
+                            if promote != "success" and promoted == "true":
+                                continue
+                            allowed = _evaluate_condition(publish, results, promoted)
+                            usable = promote == "success" and promoted == "true" or built == "success"
+                            self.assertEqual(
+                                allowed, tag == "success" and ci == "success" and usable,
+                                (results, promoted),
+                            )
+                            self.assertEqual(
+                                _evaluate_condition(verify, results, promoted),
+                                tag == "success" and usable,
+                                (results, promoted),
+                            )
+                            self.assertEqual(
+                                _evaluate_condition(candidate, results, promoted),
+                                tag == "success" and promoted != "true",
+                                (results, promoted),
+                            )
 
-        self.assertTrue(
-            any("checksums must not run after a failed release gate" in error for error in errors)
-        )
+    def test_publish_condition_regressions_are_rejected(self) -> None:
+        for old, new in (
+            ("needs.verify-ci.result == 'success' && ", ""),
+            ("|| needs.candidate.result == 'success'", "|| needs.candidate.result != 'skipped'"),
+            ("!cancelled() && needs.verify-tag", "needs.verify-tag"),
+            ("needs.promote.outputs.promoted == 'true') ||", "needs.promote.outputs.promoted != 'false') ||"),
+        ):
+            with self.subTest(old=old):
+                cut = self.workflow.index("\n  publish-release:")
+                head, tail = self.workflow[:cut], self.workflow[cut:]
+                self.assertIn(old, tail)
+                self.assertTrue(any(
+                    "publish-release must run only after CI" in error
+                    for error in self.errors(head + tail.replace(old, new, 1))
+                ))
 
-    def test_verify_ci_must_skip_if_candidate_packaging_fails(self) -> None:
-        workflow = self.workflow.replace("  verify-ci:\n", "  verify-ci:\n    if: always()\n", 1)
-        self.assertTrue(
-            any("verify-ci must not run after a failed release gate" in error for error in self.errors(workflow))
-        )
+    def test_promote_must_mark_only_after_the_verified_upload(self) -> None:
+        for old, new in (
+            ("        if: steps.promote.outputs.verified == 'true'\n        run:", "        run:"),
+            ("promoted: ${{ steps.mark.outputs.promoted }}", "promoted: ${{ steps.promote.outputs.verified }}"),
+            ("        if: steps.promote.outputs.verified == 'true'\n        uses: actions/upload-artifact@",
+             "        uses: actions/upload-artifact@"),
+        ):
+            with self.subTest(old=old[:50]):
+                self.assertIn(old, self.workflow)
+                self.assertTrue(
+                    any("promote must" in error for error in self.errors(self.workflow.replace(old, new, 1)))
+                )
 
     def test_verify_ci_without_ancestry_check_or_extra_permission_is_rejected(self) -> None:
         workflow = self.workflow.replace(
@@ -1144,28 +1260,163 @@ class ReleaseCiGateValidationTests(unittest.TestCase):
         self.assertTrue(any("ancestry" in error for error in errors))
         self.assertTrue(any("permissions must be exactly" in error for error in errors))
 
-
-    def test_candidates_do_not_gain_release_permissions(self) -> None:
+    def test_only_the_candidate_call_may_grant_attestation_permissions(self) -> None:
         workflow = self.workflow.replace(
-            "  build:\n", "  build:\n    permissions: write-all\n    environment: release\n", 1
+            "      attestations: write\n      contents: read\n      id-token: write\n    uses:",
+            "      attestations: write\n      contents: write\n      id-token: write\n    uses:",
+            1,
         )
-        self.assertTrue(any("build must stay read-only" in error for error in self.errors(workflow)))
+        self.assertNotEqual(self.workflow, workflow)
+        self.assertTrue(any("candidate permissions must be exactly" in error for error in self.errors(workflow)))
+        workflow = self.workflow.replace("  verify-tag:\n", "  verify-tag:\n    environment: release\n", 1)
+        self.assertTrue(any("verify-tag must stay read-only" in error for error in self.errors(workflow)))
 
     def test_release_downloads_cannot_read_another_run(self) -> None:
         workflow = self.workflow.replace(
-            "          path: private-publish/checksums\n",
-            "          path: private-publish/checksums\n          run-id: 123\n",
+            "          name: release-set\n          path: private-publish\n",
+            "          name: release-set\n          path: private-publish\n          run-id: 123\n",
             1,
         )
+        self.assertNotEqual(self.workflow, workflow)
         self.assertTrue(any("same-run artifacts" in error for error in self.errors(workflow)))
 
     def test_release_uploads_support_same_run_retries(self) -> None:
-        for job in self.jobs.values():
-            for step in job.get("steps", []):
-                if step.get("uses", "").startswith("actions/upload-artifact@"):
-                    with self.subTest(artifact=step["with"]["name"]):
-                        self.assertEqual(30, step["with"]["retention-days"])
-                        self.assertIs(True, step["with"]["overwrite"])
+        candidate = CHECK_PACKAGE_METADATA.parse_yaml_document(
+            (SCRIPT.parents[1] / ".github/workflows/release-candidate.yml").read_text(encoding="utf-8")
+        )["jobs"]
+        for jobs in (self.jobs, candidate):
+            for job in jobs.values():
+                for step in job.get("steps", []):
+                    if step.get("uses", "").startswith("actions/upload-artifact@"):
+                        with self.subTest(artifact=step["with"]["name"]):
+                            self.assertEqual(30, step["with"]["retention-days"])
+                            self.assertIs(True, step["with"]["overwrite"])
+
+
+class CandidateWorkflowValidationTests(unittest.TestCase):
+    """The reusable candidate workflow builds, smokes and attests but never publishes."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.workflow = (
+            SCRIPT.parents[1] / ".github/workflows/release-candidate.yml"
+        ).read_text(encoding="utf-8")
+
+    def errors(self, workflow: str) -> list[str]:
+        return CHECK_PACKAGE_METADATA.validate_workflow(workflow, "mini-agent")
+
+    def assertRejected(self, old: str, new: str, expected: str, *, count: int = 1) -> None:
+        self.assertIn(old, self.workflow)
+        errors = self.errors(self.workflow.replace(old, new, count))
+        self.assertTrue(any(expected in error for error in errors), errors)
+
+    def test_checked_in_candidate_workflow_is_accepted(self) -> None:
+        self.assertEqual([], self.errors(self.workflow))
+
+    def test_triggers_are_dispatch_without_inputs_and_workflow_call_only(self) -> None:
+        self.assertRejected(
+            "on:\n  workflow_dispatch:\n", "on:\n  push:\n  workflow_dispatch:\n", "workflow_call"
+        )
+        self.assertRejected(
+            "  workflow_dispatch:\n", "  workflow_dispatch:\n    inputs:\n      x:\n        type: string\n",
+            "workflow_call",
+        )
+
+    def test_intel_archive_smoke_and_vsix_stay_on_the_native_intel_runner(self) -> None:
+        self.assertRejected(
+            "          - os: macos-15-intel\n            target: x86_64-apple-darwin",
+            "          - os: macos-latest\n            target: x86_64-apple-darwin",
+            "native-smoke",
+        )
+        self.assertRejected(
+            "          - os: macos-15-intel\n            rust-target: x86_64-apple-darwin",
+            "          - os: macos-latest\n            rust-target: x86_64-apple-darwin",
+            "matching executable",
+        )
+
+    def test_intel_binary_is_cross_compiled_and_never_executed_on_the_arm_builder(self) -> None:
+        cut = self.workflow.index("\n  build-macos-intel:")
+        end = self.workflow.index("\n  musl-git:")
+        job = self.workflow[cut:end]
+        for old, new in (
+            ("runs-on: macos-latest", f"runs-on: macos-15-intel"),
+            ("--arch x86_64 --max-min-os 10.12", "--arch x86_64 --max-min-os 99.0"),
+            ("MINI_AGENT_GIT_RUNTIME_BUNDLE=$relative", "MINI_AGENT_GIT_RUNTIME_BUNDLE=none"),
+            ("needs: [package-metadata, macos-git]", "needs: [package-metadata]"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, job)
+                mutated = self.workflow[:cut] + job.replace(old, new, 1) + self.workflow[end:]
+                self.assertTrue(any("build-macos-intel" in error for error in self.errors(mutated)))
+        executing = job.replace(
+            "      - name: Package", '      - name: Run\n        run: target/release/mini-agent --version\n      - name: Package', 1
+        )
+        self.assertNotEqual(job, executing)
+        mutated = self.workflow[:cut] + executing + self.workflow[end:]
+        self.assertTrue(any("without executing the binary" in error for error in self.errors(mutated)))
+
+    def test_native_git_job_is_the_only_job_on_the_slow_runner_besides_smoke_and_vsix(self) -> None:
+        for job in ("build", "build-static", "build-windows"):
+            cut = self.workflow.index(f"\n  {job}:")
+            end = re.compile(r"\n  [a-z-]+:\n").search(self.workflow, cut + 5).start()
+            mutated = self.workflow[:cut] + self.workflow[cut:end].replace(
+                "runs-on: ", "runs-on: macos-15-intel # ", 1
+            ) + self.workflow[end:]
+            with self.subTest(job=job):
+                self.assertTrue(any("slow macos-15-intel runner" in error for error in self.errors(mutated)))
+        self.assertRejected('MACOSX_DEPLOYMENT_TARGET: "15.0"', 'MACOSX_DEPLOYMENT_TARGET: "26.0"', "macos-git")
+
+    def test_attestation_is_dispatch_from_main_only_and_covers_only_the_manifest(self) -> None:
+        self.assertRejected(
+            "if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}",
+            "if: ${{ github.event_name == 'workflow_dispatch' }}",
+            "attest-manifest must run only after assemble",
+        )
+        self.assertRejected(
+            "subject-path: attest-input/candidate-manifest.json",
+            "subject-path: attest-input/*",
+            "only candidate-manifest.json",
+        )
+        # A second job gaining the signing permissions is rejected.
+        cut = self.workflow.index("\n  assemble:")
+        mutated = self.workflow[:cut] + self.workflow[cut:].replace(
+            "  assemble:\n", "  assemble:\n    permissions:\n      id-token: write\n", 1
+        )
+        self.assertTrue(any("must not set its own permissions" in error for error in self.errors(mutated)))
+
+    def test_assemble_needs_every_smoke_vsix_and_msi_job(self) -> None:
+        cut = self.workflow.index("\n  assemble:")
+        head, tail = self.workflow[:cut], self.workflow[cut:]
+        needs = re.search(r"\n    needs: \[([^\]]*)\]", tail)
+        self.assertIsNotNone(needs)
+        for removed in ("archive-smoke", "vscode-vsix", "vscode-candidates", "windows-msi", "windows-installer"):
+            with self.subTest(removed=removed):
+                kept = ", ".join(n for n in needs.group(1).split(", ") if n != removed)
+                mutated = head + tail.replace(needs.group(0), f"\n    needs: [{kept}]", 1)
+                self.assertTrue(any("assemble must need every smoke" in error for error in self.errors(mutated)))
+        self.assertRejected("  assemble:\n", "  assemble:\n    if: always()\n", "must run unconditionally")
+
+    def test_candidates_serialise_per_commit_without_cancelling(self) -> None:
+        self.assertRejected("cancel-in-progress: false", "cancel-in-progress: true", "without cancelling")
+
+    def test_candidate_never_reads_another_run_or_ref(self) -> None:
+        self.assertRejected(
+            "          pattern: archives-${{ matrix.target }}*\n",
+            "          pattern: archives-${{ matrix.target }}*\n          run-id: 1\n",
+            "same-run artifacts",
+        )
+
+    def test_candidate_jobs_have_no_publication_surface(self) -> None:
+        self.assertRejected("  package-metadata:\n", "  package-metadata:\n    environment: release\n", "read-only and private")
+        for forbidden in ("gh release", "contents: write"):
+            self.assertNotIn(forbidden, self.workflow)
+
+    def test_pretag_candidate_labels_the_source_with_the_cargo_derived_tag(self) -> None:
+        self.assertNotIn("${{ github.ref_name }}", self.workflow)
+        self.assertRejected(
+            '"$RELEASE_TAG" . HEAD --allow-pretag-release', '"$GITHUB_REF_NAME" . HEAD --allow-pretag-release',
+            "Corresponding Source",
+        )
 
 
 class ReleaseIdentityValidationTests(unittest.TestCase):

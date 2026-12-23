@@ -128,29 +128,33 @@ class ReleaseArtifactManifestTests(unittest.TestCase):
         self.assertNotIn("cargo install", smoke_job)
 
     def test_release_workflow_ships_and_checks_a_per_build_inventory(self) -> None:
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        # Each of the three build jobs generates a full and a lite inventory
-        # for its matrix target, and every archive packages the matching one.
-        self.assertEqual(3, workflow.count("- name: Generate third-party license inventories"))
+        workflow = (ROOT / ".github/workflows/release-candidate.yml").read_text()
+        # Full and lite are separate jobs/rows in build, build-macos-intel and
+        # build-windows; each generates and packages the one inventory for its
+        # variant. The musl job still builds both variants in sequence.
+        self.assertEqual(3, workflow.count("- name: Generate the third-party license inventory"))
+        self.assertEqual(1, workflow.count("- name: Generate third-party license inventories"))
+        self.assertEqual(3, workflow.count("${FEATURE_FLAGS:+\"$FEATURE_FLAGS\"} \\\n            --output target/third-party/THIRD_PARTY_LICENSES"))
         self.assertEqual(
-            3,
+            1,
             workflow.count(
                 "--no-default-features \\\n"
                 "            --output target/third-party/lite/THIRD_PARTY_LICENSES"
             ),
         )
         self.assertEqual(
-            6,
+            5,
             workflow.count("python3 scripts/package-release-binary.py"),
         )
+        self.assertEqual(3, workflow.count('--third-party-licenses "target/third-party/THIRD_PARTY_LICENSES"'))
         self.assertEqual(
-            3,
+            1,
             workflow.count(
                 '--third-party-licenses "target/third-party/full/THIRD_PARTY_LICENSES"'
             ),
         )
         self.assertEqual(
-            3,
+            1,
             workflow.count(
                 '--third-party-licenses "target/third-party/lite/THIRD_PARTY_LICENSES"'
             ),

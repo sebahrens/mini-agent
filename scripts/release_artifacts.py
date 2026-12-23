@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,40 @@ SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SHA256_LINE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)$")
 REQUIRED_DOCUMENTS = ("LICENSE", "NOTICE", "SOURCE.md", "THIRD_PARTY_LICENSES")
 INVENTORY_FEATURES = {"default": False, "no-default": True}
+RELEASE_TAG = re.compile(
+    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+)
+RELEASE_VERSION = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+)
+# The one list of binary archive targets. Every consumer derives its file names
+# from the functions below rather than keeping a private copy.
+ARCHIVE_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+)
+VSCODE_TARGETS = (
+    "linux-x64",
+    "linux-arm64",
+    "darwin-x64",
+    "darwin-arm64",
+    "win32-x64",
+    "win32-arm64",
+)
+MSI_ARCHITECTURES = ("x64", "arm64")
+# Directories of the private publication tree, relative to its root.
+LAYOUT_ARCHIVES = "archive-set"
+LAYOUT_CHECKSUMS = "checksums/SHA256SUMS"
+LAYOUT_VSCODE = "vscode"
+LAYOUT_WINDOWS = "windows"
 WINDOWS_PRIVATE_DIRECTORY_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -159,7 +194,11 @@ def parse_manifest(path: Path) -> dict[str, str]:
 
 
 def verify_manifest(root: Path, expected_file: Path, manifest_path: Path) -> None:
-    expected = read_expected(expected_file)
+    verify_manifest_names(root, read_expected(expected_file), manifest_path)
+
+
+def verify_manifest_names(root: Path, expected: list[str], manifest_path: Path) -> None:
+    expected = sorted(expected)
     candidates = collect_candidates(root)
     try:
         manifest_inside_root = manifest_path.resolve().is_relative_to(root.resolve())
@@ -184,6 +223,143 @@ def verify_manifest(root: Path, expected_file: Path, manifest_path: Path) -> Non
         actual = sha256(candidates[name])
         if actual != manifest[name]:
             raise ReleaseArtifactError(f"checksum mismatch: {name}")
+
+
+def check_release_identity(tag: str, version: str) -> None:
+    if RELEASE_TAG.fullmatch(tag) is None:
+        raise ReleaseArtifactError(f"invalid release tag: {tag!r}")
+    if RELEASE_VERSION.fullmatch(version) is None or tag != f"v{version}":
+        raise ReleaseArtifactError(
+            f"release tag {tag!r} does not match version {version!r}"
+        )
+
+
+def expected_archive_names(tag: str) -> list[str]:
+    """Sixteen binary archives plus the tag-named Corresponding Source archive."""
+    check_release_identity(tag, tag[1:])
+    return [
+        *(f"mini-agent-{target}.tar.gz" for target in ARCHIVE_TARGETS),
+        *(f"mini-agent-lite-{target}.tar.gz" for target in ARCHIVE_TARGETS),
+        f"mini-agent-{tag}-source.tar.gz",
+    ]
+
+
+def expected_vscode_names(version: str) -> list[str]:
+    return [f"mini-agent-{version}-{target}.vsix" for target in VSCODE_TARGETS] + [
+        f"mini-agent-{version}-{target}.cdx.json" for target in VSCODE_TARGETS
+    ]
+
+
+def expected_msi_names() -> list[str]:
+    return [f"mini-agent-windows-{arch}.msi" for arch in MSI_ARCHITECTURES]
+
+
+def expected_release_names(tag: str, version: str) -> list[str]:
+    """The exact 34 publication assets, in one place."""
+    check_release_identity(tag, version)
+    return [
+        *expected_archive_names(tag),
+        "SHA256SUMS",
+        "VSIX_SHA256SUMS",
+        "MSI_SHA256SUMS",
+        *expected_msi_names(),
+        *expected_vscode_names(version),
+    ]
+
+
+def verify_release_set(root: Path, tag: str, version: str) -> None:
+    """Closed validation of the complete private publication tree."""
+    check_release_identity(tag, version)
+    validate_candidate_set(root, sorted(expected_release_names(tag, version)))
+    verify_manifest_names(
+        root / LAYOUT_ARCHIVES, expected_archive_names(tag), root / LAYOUT_CHECKSUMS
+    )
+    verify_manifest_names(
+        root / LAYOUT_VSCODE,
+        expected_vscode_names(version),
+        root / LAYOUT_VSCODE / "VSIX_SHA256SUMS",
+    )
+    verify_manifest_names(
+        root / LAYOUT_WINDOWS,
+        expected_msi_names(),
+        root / LAYOUT_WINDOWS / "MSI_SHA256SUMS",
+    )
+
+
+MACHO_CPU = {"x86_64": 0x01000007, "aarch64": 0x0100000C}
+LC_VERSION_MIN_MACOSX = 0x24
+LC_BUILD_VERSION = 0x32
+PLATFORM_MACOS = 1
+
+
+def parse_os_version(text: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"([0-9]{1,3})\.([0-9]{1,3})(?:\.([0-9]{1,3}))?", text)
+    if match is None:
+        raise ReleaseArtifactError(f"invalid OS version: {text!r}")
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch or 0)
+
+
+def macho_identity(path: Path) -> tuple[str, tuple[int, int, int]]:
+    """Return (architecture, minimum macOS) of a thin 64-bit little-endian Mach-O."""
+    try:
+        with path.open("rb") as source:
+            header = source.read(32)
+            if len(header) < 32 or header[:4] != b"\xcf\xfa\xed\xfe":
+                raise ReleaseArtifactError(f"not a thin 64-bit Mach-O executable: {path}")
+            cpu, _sub, _type, count, size = struct.unpack_from("<IIIII", header, 4)
+            if not 0 < count <= 4096 or not 0 < size <= 1024 * 1024:
+                raise ReleaseArtifactError(f"implausible Mach-O load commands: {path}")
+            commands = source.read(size)
+    except OSError as error:
+        raise ReleaseArtifactError(f"cannot read Mach-O file: {error}") from error
+    if len(commands) != size:
+        raise ReleaseArtifactError(f"truncated Mach-O load commands: {path}")
+    architecture = next((name for name, value in MACHO_CPU.items() if value == cpu), None)
+    if architecture is None:
+        raise ReleaseArtifactError(f"unsupported Mach-O CPU type {cpu:#x}: {path}")
+    minimum: tuple[int, int, int] | None = None
+    offset = 0
+    for _ in range(count):
+        if offset + 8 > len(commands):
+            raise ReleaseArtifactError(f"truncated Mach-O load command: {path}")
+        command, length = struct.unpack_from("<II", commands, offset)
+        if length < 8 or offset + length > len(commands):
+            raise ReleaseArtifactError(f"malformed Mach-O load command: {path}")
+        encoded: int | None = None
+        if command == LC_BUILD_VERSION and length >= 16:
+            platform, encoded = struct.unpack_from("<II", commands, offset + 8)
+            if platform != PLATFORM_MACOS:
+                encoded = None
+        elif command == LC_VERSION_MIN_MACOSX and length >= 16:
+            encoded = struct.unpack_from("<I", commands, offset + 8)[0]
+        if encoded is not None:
+            found = (encoded >> 16, (encoded >> 8) & 0xFF, encoded & 0xFF)
+            if minimum is not None and minimum != found:
+                raise ReleaseArtifactError(f"conflicting Mach-O minimum OS versions: {path}")
+            minimum = found
+        offset += length
+    if minimum is None:
+        raise ReleaseArtifactError(f"Mach-O file declares no minimum macOS version: {path}")
+    return architecture, minimum
+
+
+def check_macho(path: Path, architecture: str, maximum_minimum_os: str) -> str:
+    """Require this architecture and a minimum OS no higher than the recorded one."""
+    if architecture not in MACHO_CPU:
+        raise ReleaseArtifactError(f"unsupported architecture: {architecture!r}")
+    limit = parse_os_version(maximum_minimum_os)
+    observed_architecture, minimum = macho_identity(path)
+    if observed_architecture != architecture:
+        raise ReleaseArtifactError(
+            f"{path.name} is {observed_architecture}, expected {architecture}"
+        )
+    if minimum > limit:
+        raise ReleaseArtifactError(
+            f"{path.name} requires macOS {'.'.join(map(str, minimum))}, "
+            f"which exceeds the recorded minimum {maximum_minimum_os}"
+        )
+    return f"{path.name}: {observed_architecture}, minimum macOS {'.'.join(map(str, minimum))}"
 
 
 def _validate_archive_members(archive: Path, executable_name: str) -> None:
@@ -501,6 +677,24 @@ def parser() -> argparse.ArgumentParser:
     candidate_set = subcommands.add_parser("validate-set")
     candidate_set.add_argument("--root", type=Path, required=True)
     candidate_set.add_argument("--expected-file", type=Path, required=True)
+    names = subcommands.add_parser("expected-names")
+    names.add_argument(
+        "--set", dest="name_set", choices=("archives", "vscode", "msi", "release"), required=True
+    )
+    names.add_argument("--tag", required=True)
+    names.add_argument("--version", required=True)
+    release_set = subcommands.add_parser("verify-release-set")
+    release_set.add_argument("--root", type=Path, required=True)
+    release_set.add_argument("--tag", required=True)
+    release_set.add_argument("--version", required=True)
+    macho = subcommands.add_parser("check-macho")
+    macho.add_argument("--binary", type=Path, required=True)
+    macho.add_argument("--arch", choices=tuple(MACHO_CPU), required=True)
+    macho.add_argument(
+        "--max-min-os",
+        required=True,
+        help="highest acceptable minimum macOS version, e.g. 10.12",
+    )
     resolutions = subcommands.add_parser("inventory-digests")
     resolutions.add_argument("targets", nargs="+")
     smoke = subcommands.add_parser("smoke")
@@ -536,6 +730,19 @@ def main() -> int:
             verify_manifest(args.root, args.expected_file, args.manifest)
         elif args.command == "validate-set":
             validate_candidate_set(args.root, read_expected(args.expected_file))
+        elif args.command == "expected-names":
+            check_release_identity(args.tag, args.version)
+            selected = {
+                "archives": lambda: expected_archive_names(args.tag),
+                "vscode": lambda: expected_vscode_names(args.version),
+                "msi": expected_msi_names,
+                "release": lambda: expected_release_names(args.tag, args.version),
+            }[args.name_set]()
+            print("\n".join(selected))
+        elif args.command == "verify-release-set":
+            verify_release_set(args.root, args.tag, args.version)
+        elif args.command == "check-macho":
+            print(check_macho(args.binary, args.arch, args.max_min_os))
         else:
             smoke_archive(
                 args.archive,

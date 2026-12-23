@@ -28,7 +28,7 @@ def validate(root: Path) -> list[str]:
     source_path = windows / "mini-agent.wxs"
     helper_path = windows / "install-vscode-extension.cmd"
     path_smoke_path = windows / "assert-msi-user-path.ps1"
-    workflow_path = root / ".github/workflows/release.yml"
+    workflow_path = root / ".github/workflows/release-candidate.yml"
     ci_path = root / ".github/workflows/ci.yml"
 
     for path in (project_path, source_path, helper_path, path_smoke_path, workflow_path, ci_path):

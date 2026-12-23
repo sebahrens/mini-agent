@@ -137,7 +137,7 @@ class GitRuntimeCiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        cls.release = (ROOT / ".github/workflows/release.yml").read_text()
+        cls.release = (ROOT / ".github/workflows/release-candidate.yml").read_text()
         cls.action = ACTION.read_text()
 
     def test_linux_native_discovery_requires_one_exact_match_without_rg(self):
@@ -201,12 +201,15 @@ class GitRuntimeCiTests(unittest.TestCase):
         gnu_rows = [row for row in job["strategy"]["matrix"]["include"]
                     if row["target"].endswith("-unknown-linux-gnu")]
         self.assertEqual(gnu_rows, [
-            {"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu"},
-            {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"},
+            {"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu", "variant": "full"},
+            {"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu", "variant": "lite"},
+            {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "variant": "full"},
+            {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "variant": "lite"},
         ])
         validate_linux_preparation(job)
         compiled = [step for step in job["steps"] if compiles_our_crate(step)]
-        self.assertEqual(len(compiled), 2, "full and lite both bootstrap guarded Git")
+        # Full and lite are separate matrix rows, each with its own prepared Git.
+        self.assertEqual(len(compiled), 1, "each variant job bootstraps guarded Git once")
 
     def test_release_gnu_missing_or_late_native_tools_are_rejected(self):
         original = linux_compiling_jobs(self.release)["build"]
@@ -264,7 +267,9 @@ class GitRuntimeCiTests(unittest.TestCase):
         windows = job_body(self.release, "build-windows")
         validate_preparation(windows)
         self.assertLess(windows.index(PREP), windows.index("- name: Build\n"))
-        self.assertLess(windows.index(PREP), windows.index("- name: Build lite\n"))
+        # Full and lite are matrix rows of one job; each row prepares its own bundle
+        # before compiling, and the variant is selected through FEATURE_FLAGS.
+        self.assertIn("matrix.variant == 'lite' && '--no-default-features'", windows)
         # Static-musl preparation is owned by the separate static publisher;
         # this action cannot label a Windows/host bundle as musl.
         self.assertNotIn(PREP, job_body(self.release, "build-static"))
@@ -336,7 +341,7 @@ class GitRuntimeCiTests(unittest.TestCase):
     def test_release_native_records_are_required_before_notices_and_source_assembly(self):
         windows = job_body(self.release, "build-windows")
         self.assertIn('collect-sources: "true"', windows)
-        self.assertLess(windows.index('collect-sources: "true"'), windows.index('Generate third-party license inventories'))
+        self.assertLess(windows.index('collect-sources: "true"'), windows.index('Generate the third-party license inventory'))
         static = job_body(self.release, "build-static")
         producer = job_body(self.release, "musl-git")
         self.assertIn('--native-sources-output "$RUNNER_TEMP/native-git-sources-${{ matrix.target }}"', producer)
@@ -359,13 +364,16 @@ class GitRuntimeCiTests(unittest.TestCase):
             self.assertIn('name: native-git-sources-${{ matrix.target }}', body)
             self.assertIn('path: ${{ env.MINI_AGENT_GIT_NATIVE_SOURCE_ROOT }}', body)
             self.assertIn('if-no-files-found: error', body)
+        # Both Windows variants collect sources, but only the full row uploads them.
+        upload = windows[windows.index("name: native-git-sources-${{ matrix.target }}") - 200:]
+        self.assertIn("matrix.variant == 'full'", upload.split("if-no-files-found", 1)[0])
         source = job_body(self.release, "corresponding-source")
-        self.assertIn('needs: [verify-tag, package-metadata, musl-git, build-windows]', source)
+        self.assertIn('needs: [package-metadata, musl-git, build-windows]', source)
         self.assertIn('pattern: native-git-sources-*', source)
         self.assertIn('for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-musl aarch64-unknown-linux-musl;', source)
         self.assertIn('test -s "$record"', source)
         self.assertIn('records+=(--native-record "$record")', source)
-        self.assertIn('HEAD "${records[@]}"', source)
+        self.assertIn('HEAD --allow-pretag-release "${records[@]}"', source)
 
     def test_windows_source_capture_is_explicit_bounded_and_not_runtime_authority(self):
         self.assertIn('collect-sources:', self.action)
