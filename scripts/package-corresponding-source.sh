@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 if [[ $# -lt 2 ]]; then
-    echo "Usage: package-corresponding-source.sh <vX.Y.Z> <output-dir> [git-ref] [--allow-untagged-label] [--compliance-docs <dir>] [--npm-vendor-cache <dir>] [--native-record <file>]..." >&2
+    echo "Usage: package-corresponding-source.sh <vX.Y.Z> <output-dir> [git-ref] [--allow-untagged-label] [--allow-pretag-release] [--compliance-docs <dir>] [--npm-vendor-cache <dir>] [--native-record <file>]..." >&2
     exit 2
 fi
 
@@ -15,6 +15,7 @@ OUTPUT_DIR="$2"
 shift 2
 SOURCE_REF=""
 ALLOW_UNTAGGED_LABEL=false
+ALLOW_PRETAG_RELEASE=false
 COMPLIANCE_DOCS=""
 NPM_VENDOR_CACHE=""
 NATIVE_RECORDS=()
@@ -22,6 +23,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --allow-untagged-label)
             ALLOW_UNTAGGED_LABEL=true
+            shift
+            ;;
+        --allow-pretag-release)
+            ALLOW_PRETAG_RELEASE=true
             shift
             ;;
         --compliance-docs)
@@ -90,6 +95,15 @@ SOURCE_COMMIT=$(git rev-parse --verify "${SOURCE_REF}^{commit}")
 if TAG_COMMIT=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null); then
     if [[ "$SOURCE_COMMIT" != "$TAG_COMMIT" ]]; then
         echo "Error: ${SOURCE_REF} does not resolve to release tag ${RELEASE_TAG}" >&2
+        exit 2
+    fi
+elif [[ "$ALLOW_PRETAG_RELEASE" == true ]]; then
+    # A release candidate is assembled on main before its tag exists. The label
+    # must still be the tag the Cargo version at that exact commit will carry;
+    # an existing tag is held to the exact-commit check above.
+    PRETAG_VERSION=$(git show "${SOURCE_COMMIT}:Cargo.toml" 2>/dev/null | sed -n 's/^version = "\([^"]*\)"$/\1/p' | head -1 || true)
+    if [[ -z "$PRETAG_VERSION" || "$RELEASE_TAG" != "v${PRETAG_VERSION}" ]]; then
+        echo "Error: pre-tag label ${RELEASE_TAG} does not match the Cargo version at ${SOURCE_COMMIT}" >&2
         exit 2
     fi
 elif [[ "$ALLOW_UNTAGGED_LABEL" != true ]]; then
