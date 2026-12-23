@@ -324,8 +324,17 @@ class Phase6CiWorkflowTests(unittest.TestCase):
         )
         probe_scope = (
             "(github.event_name != 'workflow_dispatch' || inputs.scope == 'full' || "
-            "inputs.scope == 'windows-general-sandbox')"
+            "inputs.scope == 'windows-general-sandbox' || inputs.scope == 'release-gates')"
         )
+        # mini-agent-j39yd: the native gates also run for the release-gates
+        # dispatch (code=false there) and dependency-policy also runs on a
+        # release tag whose pre-tag evidence skips every code job.
+        gate_code = "(needs.changes.outputs.code == 'true' || needs.changes.outputs.release_gates == 'true')"
+        gate_jobs = {
+            "linux-sandbox-policy", "macos-worker-containment-gate",
+            "windows-worker-containment-gate", "windows-general-sandbox-policy",
+            "phase6-cross-platform-gate",
+        }
         for job in jobs:
             condition = job_body(self.workflow, job).splitlines()[0].strip()
             with self.subTest(job=job):
@@ -358,6 +367,10 @@ class Phase6CiWorkflowTests(unittest.TestCase):
                 self.assertIn(expected, conjuncts, condition)
                 if "needs.changes.outputs.code" in condition:
                     expected_code = "needs.changes.outputs.code == 'true'"
+                    if job in gate_jobs:
+                        expected_code = gate_code
+                    if job == "dependency-policy":
+                        expected_code = "(needs.changes.outputs.code == 'true' || needs.changes.outputs.pretag_evidence != '')"
                     if job == "windows-default-compile":
                         expected_code = "(needs.changes.outputs.code == 'true' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'windows-command-family' || inputs.scope == 'windows-session-storage')))"
                     self.assertIn(expected_code, conjuncts)
@@ -1573,6 +1586,126 @@ class CiSuccessPolicyTests(unittest.TestCase):
         needs["changes"]["outputs"]["full"] = "false"
         self.assertIn("test finished with 'skipped'", ci_success.evaluate(needs, "push", ref, sha))
 
+    PRETAG_SHA = "a" * 40
+    TAG = "refs/tags/v1.2.3"
+
+    def pretag_needs(self, sha: str = PRETAG_SHA, evidence: str | None = None) -> dict[str, object]:
+        """A tag run that skipped every code job on the strength of pre-tag evidence."""
+        from scripts.tag_ci_evidence import NATIVE_ROWS, ORDINARY_ROWS
+
+        proof = {
+            "sha": sha,
+            "main_run_id": 100, "main_run_attempt": 1,
+            "main_job_ids": list(range(1000, 1000 + len(ORDINARY_ROWS))),
+            "gates_run_id": 200, "gates_run_attempt": 1,
+            "gates_job_ids": list(range(2000, 2000 + len(NATIVE_ROWS))),
+        }
+        needs = {
+            job: {"result": "skipped", "outputs": {}}
+            for job in (
+                "test", "clippy", "windows-msi", "harness-regression", "package",
+                "macos-worker-containment-gate", "phase6-cross-platform-gate",
+            )
+        }
+        needs["changes"] = {"result": "success", "outputs": {
+            "code": "false", "pretag_evidence": json.dumps(proof) if evidence is None else evidence,
+        }}
+        needs["fmt"] = {"result": "success", "outputs": {}}
+        needs["dependency-policy"] = {"result": "success", "outputs": {}}
+        needs["tag-ci-evidence"] = {"result": "success", "outputs": {}}
+        return needs
+
+    def test_pretag_evidence_lets_a_release_tag_skip_covered_jobs(self) -> None:
+        from scripts import ci_success
+
+        needs = self.pretag_needs()
+        self.assertEqual([], ci_success.evaluate(needs, "push", self.TAG, self.PRETAG_SHA))
+
+    def test_pretag_evidence_is_bound_to_this_sha_event_and_schema(self) -> None:
+        from scripts import ci_success
+
+        errors_expected = ci_success.evaluate(self.pretag_needs(evidence=""), "push", self.TAG, self.PRETAG_SHA)
+        # code=false on a tag without valid evidence stays an error, as before.
+        self.assertIn("test finished with 'skipped'", errors_expected)
+        self.assertIn("macos-worker-containment-gate finished with 'skipped'", errors_expected)
+        proof = json.loads(self.pretag_needs()["changes"]["outputs"]["pretag_evidence"])
+        for label, evidence in (
+            ("not json", "{"), ("extra key", json.dumps(proof | {"x": 1})),
+            ("wrong attempt type", json.dumps(proof | {"main_run_attempt": True})),
+            ("short ids", json.dumps(proof | {"gates_job_ids": [1]})),
+            ("same runs", json.dumps(proof | {"gates_run_id": proof["main_run_id"]})),
+            ("wrong sha", json.dumps(proof | {"sha": "b" * 40})),
+        ):
+            with self.subTest(label=label):
+                errors = ci_success.evaluate(
+                    self.pretag_needs(evidence=evidence), "push", self.TAG, self.PRETAG_SHA
+                )
+                self.assertIn("test finished with 'skipped'", errors)
+        # The tag's own SHA must match the evidence.
+        self.assertIn(
+            "test finished with 'skipped'",
+            ci_success.evaluate(self.pretag_needs(), "push", self.TAG, "b" * 40),
+        )
+        self.assertIn(
+            "test finished with 'skipped'",
+            ci_success.evaluate(self.pretag_needs(), "push", self.TAG, ""),
+        )
+        # Only a v* tag push reads the evidence: every other event decides
+        # exactly as it does without it (documentation-only policy).
+        for event, ref in (
+            ("push", "refs/heads/main"), ("pull_request", "refs/pull/1/merge"),
+            ("workflow_dispatch", "refs/heads/main"), ("schedule", "refs/heads/main"),
+            ("push", "refs/tags/release-1"),
+        ):
+            with self.subTest(event=event, ref=ref):
+                self.assertEqual(
+                    ci_success.evaluate(self.pretag_needs(evidence=""), event, ref, self.PRETAG_SHA),
+                    ci_success.evaluate(self.pretag_needs(), event, ref, self.PRETAG_SHA),
+                )
+        # With code=true the evidence cannot excuse a skipped job anywhere.
+        for event, ref in (("push", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main")):
+            needs = self.pretag_needs()
+            needs["changes"]["outputs"]["code"] = "true"
+            self.assertIn("test finished with 'skipped'", ci_success.evaluate(needs, event, ref, self.PRETAG_SHA))
+
+    def test_pretag_evidence_still_requires_changes_fmt_and_dependency_policy(self) -> None:
+        from scripts import ci_success
+
+        for job in ("fmt", "dependency-policy"):
+            for result in ("skipped", "failure", "cancelled"):
+                with self.subTest(job=job, result=result):
+                    needs = self.pretag_needs()
+                    needs[job]["result"] = result
+                    errors = ci_success.evaluate(needs, "push", self.TAG, self.PRETAG_SHA)
+                    self.assertIn(f"{job} finished with {result!r}", errors)
+                    # The evidence no longer excuses the other skipped jobs.
+                    self.assertIn("test finished with 'skipped'", errors)
+        needs = self.pretag_needs()
+        needs["changes"]["result"] = "failure"
+        self.assertNotEqual([], ci_success.evaluate(needs, "push", self.TAG, self.PRETAG_SHA))
+        del needs["dependency-policy"]
+        self.assertNotEqual([], ci_success.evaluate(needs, "push", self.TAG, self.PRETAG_SHA))
+
+    def test_pretag_evidence_never_excuses_a_failed_or_cancelled_job(self) -> None:
+        from scripts import ci_success
+
+        for result in ("failure", "cancelled"):
+            for job in ("test", "package", "tag-ci-evidence", "phase6-cross-platform-gate"):
+                with self.subTest(job=job, result=result):
+                    needs = self.pretag_needs()
+                    needs[job]["result"] = result
+                    self.assertEqual(
+                        [f"{job} finished with {result!r}"],
+                        ci_success.evaluate(needs, "push", self.TAG, self.PRETAG_SHA),
+                    )
+
+    def test_pretag_evidence_is_ignored_when_code_is_true(self) -> None:
+        from scripts import ci_success
+
+        needs = self.pretag_needs()
+        needs["changes"]["outputs"]["code"] = "true"
+        self.assertIn("test finished with 'skipped'", ci_success.evaluate(needs, "push", self.TAG, self.PRETAG_SHA))
+
     def test_resolver_error_requires_both_matrices_to_run_fresh(self) -> None:
         ref = "refs/tags/v1.2.3"
         needs = self.needs("true", tag_ci_evidence="failure")
@@ -2165,6 +2298,240 @@ class WindowsGeneralPreflightDiagnosticsCiTests(unittest.TestCase):
         ]:
             with self.subTest(before=before), self.assertRaises(AssertionError):
                 self.validate(workflow, prefix + "pub(crate) fn verify_direct_command(" + body.replace(before, after) + "\nfn build_helper(" + rest)
+
+
+def parse_yaml_block(lines: list[str], index: int, indent: int) -> tuple[object, int]:
+    """Parse the small YAML subset the job matrices use (maps, lists, scalars)."""
+
+    def scalar(text: str) -> object:
+        text = text.strip()
+        if text.startswith("[") and text.endswith("]"):
+            return [item.strip().strip("'\"") for item in text[1:-1].split(",")]
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+            return text[1:-1]
+        return {"true": True, "false": False}.get(text, text)
+
+    def significant(i: int) -> int:
+        while i < len(lines) and (not lines[i].strip() or lines[i].strip().startswith("#")):
+            i += 1
+        return i
+
+    index = significant(index)
+    if index >= len(lines) or len(lines[index]) - len(lines[index].lstrip()) < indent:
+        return None, index
+    if lines[index].lstrip().startswith("- "):
+        items: list[object] = []
+        while True:
+            index = significant(index)
+            if index >= len(lines):
+                break
+            line = lines[index]
+            here = len(line) - len(line.lstrip())
+            if here != indent or not line.lstrip().startswith("- "):
+                break
+            rest = line.lstrip()[2:]
+            if re.match(r"[A-Za-z_]+:( |$)", rest) and not rest.startswith("${{"):
+                lines[index] = " " * (indent + 2) + rest
+                item, index = parse_yaml_block(lines, index, indent + 2)
+            else:
+                item, index = scalar(rest), index + 1
+            items.append(item)
+        return items, index
+    mapping: dict[str, object] = {}
+    while True:
+        index = significant(index)
+        if index >= len(lines):
+            break
+        line = lines[index]
+        here = len(line) - len(line.lstrip())
+        if here != indent:
+            break
+        key, _, value = line.strip().partition(":")
+        if value.strip():
+            mapping[key] = scalar(value)
+            index += 1
+        else:
+            child, index = parse_yaml_block(lines, index + 1, indent + 2)
+            if child is None:
+                child, index = parse_yaml_block(lines, index, indent)
+            mapping[key] = child
+    return mapping, index
+
+
+def job_rows(workflow: str, job: str) -> dict[str, str]:
+    """GitHub job names and runner labels of a job on a full-scope push to main."""
+
+    from itertools import product
+
+    body = job_body(workflow, job)
+    header = body.split("    steps:\n", 1)[0]
+    runs_on = re.search(r"(?m)^    runs-on: (.+)$", header).group(1).strip()
+    if "      matrix:\n" not in header:
+        return {job: runs_on}
+    lines = header.split("      matrix:\n", 1)[1].split("\n")
+    block = []
+    for line in lines:
+        if line.strip() and not line.startswith("        "):
+            break
+        block.append(line)
+    matrix, _ = parse_yaml_block(block, 0, 8)
+    include = matrix.pop("include", [])
+    exclude = matrix.pop("exclude", [])
+    dimensions = []
+    for key, values in matrix.items():
+        if isinstance(values, str):
+            # fromJSON(needs.changes.outputs.test_os) on a full code scope.
+            assert "fromJSON(needs.changes.outputs.test_os)" in values, values
+            values = ["ubuntu-latest", "macos-latest"]
+        dimensions.append((key, values))
+    combos = [dict(zip((k for k, _ in dimensions), row)) for row in product(*(v for _, v in dimensions))] \
+        if dimensions else []
+    combos = [
+        combo for combo in combos
+        if not any(all(combo.get(k) == v for k, v in rule.items()) for rule in exclude)
+    ]
+    combos += include
+
+    def flatten(value: object) -> list[str]:
+        if isinstance(value, dict):
+            return [text for item in value.values() for text in flatten(item)]
+        text = {True: "true", False: "false"}.get(value, value)
+        return [text] if text != "" else []
+
+    rows = {}
+    for combo in combos:
+        parts = [text for value in combo.values() for text in flatten(value)]
+        name = f"{job} ({', '.join(parts)})" if parts else job
+        rows[name] = combo["os"] if runs_on == "${{ matrix.os }}" else runs_on
+    return rows
+
+
+class PretagEvidenceWorkflowTests(unittest.TestCase):
+    """The resolver's literal row lists must follow ci.yml (mini-agent-j39yd)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.workflow = WORKFLOW.read_text(encoding="utf-8")
+        cls.jobs = workflow_jobs(cls.workflow)
+
+    def derived(self, jobs: list[str]) -> dict[str, str]:
+        rows: dict[str, str] = {}
+        for job in jobs:
+            for name, label in job_rows(self.workflow, job).items():
+                self.assertNotIn(name, rows)
+                rows[name] = label
+        return rows
+
+    def heavy_jobs(self) -> list[str]:
+        return [
+            job for job in self.jobs
+            if Phase6CiWorkflowTests.HEAVY_TERM in job_body(self.workflow, job).splitlines()[0]
+        ]
+
+    def test_matrix_expander_reproduces_the_real_hosted_job_names(self) -> None:
+        # Names observed in the hosted push run 51265069087 (mini-agent-j39yd).
+        rows = self.derived(["platform-paths", "package-compliance-smoke", "windows-hooks-compile"])
+        for name, label in (
+            ("platform-paths (windows-latest, default, true)", "windows-latest"),
+            ("platform-paths (ubuntu-latest, js, --no-default-features --features js, false)", "ubuntu-latest"),
+            ("platform-paths (macos-latest, default, true)", "macos-latest"),
+            ("package-compliance-smoke (macos-latest, --channel homebrew)", "macos-latest"),
+            ("windows-hooks-compile (--no-default-features --features hooks,advisor,lsp,multimodal,pdf)", "windows-latest"),
+        ):
+            self.assertEqual(label, rows.get(name), name)
+        self.assertEqual(9 + 2 + 2, len(rows))
+
+    def test_ordinary_rows_match_a_full_code_push_run(self) -> None:
+        from scripts.tag_ci_evidence import BY_DESIGN_SKIPPED, ORDINARY_ROWS
+
+        heavy = self.heavy_jobs()
+        self.assertEqual(
+            {"macos-worker-containment-gate", "windows-worker-containment-gate",
+             "windows-general-sandbox-policy", "phase6-cross-platform-gate"},
+            set(heavy),
+        )
+        self.assertEqual(set(heavy) | {"tag-ci-evidence"}, set(BY_DESIGN_SKIPPED))
+        ordinary = [job for job in self.jobs if job not in BY_DESIGN_SKIPPED]
+        self.assertEqual(ORDINARY_ROWS, self.derived(ordinary))
+
+    def test_native_rows_follow_the_phase6_aggregate_needs(self) -> None:
+        from scripts.tag_ci_evidence import NATIVE_ROWS
+
+        aggregate = job_body(self.workflow, "phase6-cross-platform-gate")
+        needs = re.findall(
+            r"(?m)^      - ([a-zA-Z0-9_-]+)$",
+            aggregate.split("    needs:\n", 1)[1].split("    runs-on:", 1)[0],
+        )
+        self.assertEqual("changes", needs[0])
+        self.assertEqual(
+            NATIVE_ROWS,
+            self.derived([*needs[1:], "phase6-cross-platform-gate"]),
+        )
+
+    def test_release_gates_dispatch_runs_only_native_gates_and_no_aggregate(self) -> None:
+        from scripts.tests.test_windows_gh_ci import admitted_jobs
+
+        gates = {
+            "changes", "linux-sandbox-policy", "macos-worker-containment-gate",
+            "windows-general-sandbox-policy", "windows-worker-containment-gate",
+            "phase6-cross-platform-gate",
+        }
+        self.assertEqual(gates, admitted_jobs(self.workflow, "workflow_dispatch", "release-gates", "false"))
+        self.assertNotIn("ci-success", gates)
+        header = self.workflow.split("  push:", 1)[0]
+        self.assertIn("          - release-gates\n", header)
+        for job in set(self.jobs) - gates - {"windows-general-sandbox-policy"}:
+            if job == "changes":
+                continue
+            with self.subTest(job=job):
+                self.assertNotIn("release_gates", job_body(self.workflow, job).splitlines()[0])
+        # Full dispatch (code=true) and the other scopes are unchanged.
+        self.assertIn("windows-general-sandbox-policy", admitted_jobs(self.workflow, "workflow_dispatch", "full", "true"))
+        self.assertNotIn("windows-general-sandbox-policy", admitted_jobs(self.workflow, "workflow_dispatch", "windows-command-family", "false"))
+
+    def test_changes_job_owns_the_lookup_with_least_privilege(self) -> None:
+        changes = job_body(self.workflow, "changes")
+        header = changes.split("    steps:\n", 1)[0]
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n", header)
+        self.assertIn("code: ${{ steps.filter.outputs.code || 'true' }}", header)
+        self.assertIn("release_gates: ${{ steps.filter.outputs.release_gates || 'false' }}", header)
+        self.assertIn("pretag_evidence: ${{ steps.filter.outputs.pretag_evidence }}", header)
+        step = changes.split("id: filter", 1)[1].split("      # Refines code=true", 1)[0]
+        env, run = step.split("        run: |", 1)
+        # Only a tag gets a token; values reach the shell through env only.
+        self.assertIn("GH_TOKEN: ${{ startsWith(github.ref, 'refs/tags/v') && github.token || '' }}", env)
+        self.assertNotIn("${{", run)
+        self.assertIn('[ "$EVENT" = push ] && [[ "$GITHUB_REF" == refs/tags/v* ]]', run)
+        self.assertIn("python3 scripts/tag_ci_evidence.py --pretag ||", run)
+        self.assertIn('[ "$EVENT" = workflow_dispatch ] && [ "$SCOPE" = release-gates ]', run)
+        # actions: read is held by the lookup jobs only.
+        holders = [job for job in self.jobs if "actions: read" in job_body(self.workflow, job)]
+        self.assertEqual(["changes", "tag-ci-evidence"], holders)
+        self.assertNotIn("tag-ci-evidence", changes)
+
+    def test_dependency_policy_runs_on_a_tag_with_evidence_but_nothing_else_does(self) -> None:
+        condition = job_body(self.workflow, "dependency-policy").splitlines()[0]
+        terms = top_level_split(condition[len("    if: "):], "&&")
+        self.assertIn("(needs.changes.outputs.code == 'true' || needs.changes.outputs.pretag_evidence != '')", terms)
+        for job in set(self.jobs) - {"dependency-policy", "changes", "ci-success"}:
+            with self.subTest(job=job):
+                self.assertNotIn("pretag_evidence", job_body(self.workflow, job))
+        # The evidence output skips ordinary jobs only through code=false:
+        # no job re-derives its own skip from the evidence.
+        self.assertEqual(1, self.workflow.count("pretag_evidence != ''"))
+
+    def test_gate_jobs_keep_their_event_filters(self) -> None:
+        for job in ("macos-worker-containment-gate", "windows-worker-containment-gate", "phase6-cross-platform-gate"):
+            condition = job_body(self.workflow, job).splitlines()[0]
+            self.assertIn(Phase6CiWorkflowTests.HEAVY_TERM, condition)
+            self.assertIn("(needs.changes.outputs.code == 'true' || needs.changes.outputs.release_gates == 'true')", condition)
+        linux = job_body(self.workflow, "linux-sandbox-policy").splitlines()[0]
+        self.assertIn("needs.changes.outputs.scope != 'vscode-dev-deps'", linux)
+
+    def test_release_candidate_policy_tests_run_in_the_fmt_job(self) -> None:
+        fmt = job_body(self.workflow, "fmt")
+        self.assertIn("scripts.tests.test_release_candidate", fmt)
+        self.assertIn("scripts.tests.test_tag_ci_evidence", fmt)
 
 
 if __name__ == "__main__":

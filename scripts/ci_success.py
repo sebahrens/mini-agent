@@ -19,8 +19,19 @@ job by design:
 
 The heavy native Phase 6 gates (HEAVY_GATES) run only for tag pushes, manual
 dispatch and the weekly schedule, so on pull requests and branch pushes their
-`skipped` result is accepted by design. A tag push or dispatch requires fresh
-successful results for these native gates.
+`skipped` result is accepted by design. A tag push or full dispatch requires
+the native gates to have passed for the exact commit within 24 hours: in this
+run, or beforehand through the exact-commit evidence below.
+
+Pre-tag evidence (mini-agent-j39yd). On a release tag, `changes` may report
+`code=false` together with a `pretag_evidence` output: a successful main push
+run and a successful `release-gates` (or full) dispatch run for the same
+commit, resolved by scripts/tag_ci_evidence.py. Only then is `skipped` accepted
+for every job except `changes`, `fmt` and `dependency-policy`, which must still
+succeed so fresh advisories are checked on the tag. The evidence is validated
+here against the tag's own SHA with a strict schema. `code=false` on a tag
+without valid evidence stays an error, and pull requests, branch pushes, the
+schedule and full dispatch never use this path.
 
 Pull requests also drop the non-default macOS `test` rows and the macOS
 `parallel-test-smoke` run from the job matrices (workflow `exclude` entries
@@ -51,13 +62,17 @@ from typing import Any
 
 if __package__:
     from .ci_scope import VSCODE_SCOPE
-    from .tag_ci_evidence import valid_evidence
+    from .tag_ci_evidence import valid_evidence, valid_pretag_evidence
 else:
     from ci_scope import VSCODE_SCOPE
-    from tag_ci_evidence import valid_evidence
+    from tag_ci_evidence import valid_evidence, valid_pretag_evidence
 
 # Jobs that must succeed on every event ci-success runs for.
 ALWAYS_REQUIRED = ("changes", "fmt")
+
+# Also required to succeed on a release tag that skips everything else on the
+# strength of pre-tag evidence: fresh advisories are checked on the tag.
+PRETAG_REQUIRED = ("dependency-policy",)
 
 
 # Slow Windows/macOS containment gates (and the aggregate that needs them),
@@ -178,6 +193,17 @@ def evaluate(needs: dict[str, Any], event: str, ref: str = "", sha: str = "") ->
         and evidence.get("result") == "success"
     )
 
+    pretag = (
+        release_tag
+        and changes.get("result") == "success"
+        and code == "false"
+        and valid_pretag_evidence(outputs.get("pretag_evidence", ""), sha)
+        and all(
+            isinstance(needs.get(job), dict) and needs[job].get("result") == "success"
+            for job in (*ALWAYS_REQUIRED, *PRETAG_REQUIRED)
+        )
+    )
+
     for job in sorted(needs):
         entry = needs[job]
         result = entry.get("result") if isinstance(entry, dict) else None
@@ -192,6 +218,8 @@ def evaluate(needs: dict[str, Any], event: str, ref: str = "", sha: str = "") ->
             if valid_evidence(evidence_outputs.get(f"{job}_evidence", ""), sha, job):
                 continue
         if result == "skipped" and job not in ALWAYS_REQUIRED and not full_matrix and not release_tag:
+            continue
+        if result == "skipped" and pretag and job not in (*ALWAYS_REQUIRED, *PRETAG_REQUIRED):
             continue
         if result == "skipped" and job in HEAVY_GATES and fast_event:
             continue

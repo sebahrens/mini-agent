@@ -51,7 +51,26 @@ Tags and unresolved history still use the full change-impact scope. For tags,
 the test and Clippy matrices can each reuse verified evidence from the exact
 commit's `main` run, independently of the input fingerprint cache. The
 [release guide](../agent/PUBLISHING_RELEASES.md#ci-gate-before-release) describes
-the evidence requirements and fresh checks. Scheduled drift checks and manual
+the evidence requirements and fresh checks.
+
+The native Phase 6 gates must have passed for the exact tagged commit within 24
+hours, either in the tag run or beforehand. The manual `release-gates` dispatch
+scope runs only those gates on `main` (`changes` reports `code=false` with an
+explicit `release_gates` output, and it never publishes `ci-success`). On a
+`v*` tag, `scripts/tag_ci_evidence.py --pretag` accepts pre-tag evidence only
+when all of the following hold for exactly the tagged SHA: one completed
+successful `push` run of `ci.yml` on `main` of this repository in which every
+ordinary job row of a full code run succeeded (a documentation-only, tests-scope
+or VS Code-scope run fails this), and a completed successful `workflow_dispatch`
+run on `main` in which every native gate row succeeded on its expected runner.
+Both started within 24 hours. Reruns of failed jobs are accepted because the
+latest attempt's complete job list must be green. With valid evidence the
+`changes` job reports `code=false` plus a `pretag_evidence` proof, the code jobs
+skip, and only `changes`, `fmt` and `dependency-policy` run on the tag;
+`ci-success` revalidates the proof against its own SHA. On any gap or API error
+the tag runs the full CI exactly as before. The expected row lists are literal
+in the resolver, and `test_phase6_ci_workflow` derives them from `ci.yml` so a
+renamed or added job fails the test. Scheduled drift checks and manual
 dispatch continue to use their event and input scopes. The formatting job runs
 the scope, fingerprint, and workflow filter regression tests on every normal
 push, including records-only changes.
