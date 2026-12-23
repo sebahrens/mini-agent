@@ -1,5 +1,3 @@
-
-
 # mini-agent
 
 **A small Rust coding agent that uses JavaScript as a safe, portable action language—and, in a

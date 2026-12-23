@@ -24,7 +24,7 @@ Connect to these services via MCP tools when needed:
 ### Google Drive
 - **Browse, create, move, and share files.** Upload/download documents. Manage folder structures. Search by name or content type.
 - Example: "Find the latest quarterly report spreadsheet and download it."
-- Example: "Create a shared folder for the Q4 project and invite team@company.com."
+- Example: "Create a shared folder for the Q4 project and invite team@example.com."
 
 ### Slack
 - **Read messages, post updates, search channels.** Query history by channel, user, date. Post formatted messages with attachments.
@@ -99,9 +99,9 @@ import smtplib
 from email.mime.text import MIMEText
 msg = MIMEText('Report attached.')
 msg['Subject'] = 'Daily Summary'
-msg['From'] = 'me@company.com'
-msg['To'] = 'boss@company.com'
-with smtplib.SMTP('smtp.company.com') as s:
+msg['From'] = 'me@example.com'
+msg['To'] = 'boss@example.com'
+with smtplib.SMTP('smtp.example.com') as s:
     s.send_message(msg)
 "
 ```
@@ -266,7 +266,7 @@ crontab -e
 0 8 * * 1 mini-agent -p "Find the latest sales spreadsheet in Google Drive, compute weekly totals, and save as PDF on the desktop" --custom-prompt=work
 
 # Every hour: check for urgent emails from the boss, notify via Slack
-0 * * * * mini-agent -p "Check Gmail for unread emails from boss@company.com in the last hour. If any are marked urgent, post a summary to Slack #alerts." --custom-prompt=work
+0 * * * * mini-agent -p "Check Gmail for unread emails from boss@example.com in the last hour. If any are marked urgent, post a summary to Slack #alerts." --custom-prompt=work
 
 # Every night at 11 PM: archive the day's work
 0 23 * * 1-5 mini-agent -p "Convert all .docx and .xlsx files modified today to PDF backups in ~/Backups/$(date +%Y-%m-%d)/" --custom-prompt=work

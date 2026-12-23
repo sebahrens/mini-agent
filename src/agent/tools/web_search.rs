@@ -613,13 +613,13 @@ mod web_search_filter_tests {
     fn web_search_blocked_domains_drop_matching_hosts_only() {
         let options = SearchOptions {
             num_results: 5,
-            blocked: vec!["pinterest.com".into()],
+            blocked: vec!["blocked.example".into()],
             ..SearchOptions::default()
         };
         let url = |u: &str| reqwest::Url::parse(u).unwrap();
-        assert!(!options.admits(&url("https://www.pinterest.com/x")));
-        assert!(options.admits(&url("https://notpinterest.com/x")));
-        assert!(options.exa_body("q")["excludeDomains"][0] == "pinterest.com");
+        assert!(!options.admits(&url("https://www.blocked.example/x")));
+        assert!(options.admits(&url("https://notblocked.example/x")));
+        assert!(options.exa_body("q")["excludeDomains"][0] == "blocked.example");
     }
 }
 
