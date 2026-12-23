@@ -319,7 +319,7 @@ def condition_value(
     if prefix:
         return ref.startswith(prefix[1])
     match = re.fullmatch(
-        r"(github\.event_name|inputs\.scope|needs\.changes\.(?:result|outputs\.(?:code|scope|full|macos|windows))"
+        r"(github\.event_name|inputs\.scope|needs\.changes\.(?:result|outputs\.(?:code|scope|full|macos|windows|release_gates|pretag_evidence))"
         r"|needs\.tag-ci-evidence\.(?:result|outputs\.(?:test|clippy)_evidence)) (==|!=) '([^']*)'",
         expression,
     )
@@ -335,6 +335,8 @@ def condition_value(
         "needs.changes.outputs.full": full,
         "needs.changes.outputs.macos": full,
         "needs.changes.outputs.windows": "true",
+        "needs.changes.outputs.release_gates": str(event == "workflow_dispatch" and scope == "release-gates").lower(),
+        "needs.changes.outputs.pretag_evidence": "",
         "needs.tag-ci-evidence.result": "success" if event == "push" and ref.startswith("refs/tags/v") else "skipped",
         "needs.tag-ci-evidence.outputs.test_evidence": "evidence" if "test" in tag_evidence else "",
         "needs.tag-ci-evidence.outputs.clippy_evidence": "evidence" if "clippy" in tag_evidence else "",

@@ -6,7 +6,11 @@ starts. This gate waits, with a bounded deadline, for that CI run's
 `ci-success` aggregate check run and passes only when it concluded `success`.
 
 The check run must belong to the CI workflow run started by the tag push itself
-(`event=push`, `head_branch=<tag>`). Tag CI requires fresh native checks and
+(`event=push`, `head_branch=<tag>`). The native Phase 6 gates must have passed
+for the exact commit within 24 hours, either in that tag run or beforehand: the
+tag run's `ci-success` accepts them only with complete exact-commit pre-tag
+evidence (a main push run plus a `release-gates` dispatch run, see
+scripts/tag_ci_evidence.py) and always runs the dependency policy fresh. It also
 verifies any exact-commit main evidence used for its ordinary test and Clippy
 matrices. Binding to the tag run's check suite also ignores same-named checks
 from other apps.

@@ -51,10 +51,14 @@ cargo install --path . --debug # the development build/install command
   The heavy Windows and macOS Phase 6 containment gates (`macos-worker-containment-gate`,
   `windows-worker-containment-gate`, `windows-general-sandbox-policy`, `phase6-cross-platform-gate`)
   run only on `v*` tag pushes, the weekly schedule and manual dispatch; `ci-success` treats them as
-  skipped-by-design on pull requests and branch pushes and requires them on tag runs. The native
-  Linux gate (`linux-sandbox-policy`) still runs on every push and pull request because Linux-only
-  code cannot be compiled on a Mac, while the macOS gates can be reproduced locally on one. Run
-  the full matrix by hand with `gh workflow run ci.yml` (scope `full`).
+  skipped-by-design on pull requests and branch pushes. A release needs them to have passed for the
+  exact tagged commit within 24 hours, either in the tag run or beforehand: run
+  `gh workflow run ci.yml -f scope=release-gates --ref main` once the commit is on `main` and its
+  push run is green. When both runs exist, the tag run skips everything they cover and runs only
+  `changes`, `fmt` and `dependency-policy` (fresh advisories); any gap runs the full tag CI.
+  The native Linux gate (`linux-sandbox-policy`) still runs on every push and pull request because
+  Linux-only code cannot be compiled on a Mac, while the macOS gates can be reproduced locally on
+  one. Run the full matrix by hand with `gh workflow run ci.yml` (scope `full`).
 - CI wall-clock shape (mini-agent-nvnkx.8). Every job hangs directly off `changes`, so a run takes as long
   as its slowest job plus any wait for hosted-runner slots; most of the long tail is queueing for the
   small macOS pool, not compute. The `--features skills` row of `test` and `clippy` was removed because

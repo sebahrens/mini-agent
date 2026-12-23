@@ -6,6 +6,10 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Release and test fixes
+
+- Release-tag CI can accept exact-commit evidence made before the tag: a complete successful main push run plus a successful `release-gates` dispatch run of the native Phase 6 gates, both within 24 hours. The tag run then skips the work they cover and still runs formatting and fresh dependency advisories; without complete evidence it runs everything as before (mini-agent-j39yd).
+
 ## [1.12.5] - 2026-12-22
 
 ### Security

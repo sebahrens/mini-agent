@@ -13,6 +13,9 @@ on:
           - windows-general-sandbox
           - windows-command-family
           - windows-session-storage
+          # Only the native Phase 6 gates (mini-agent-j39yd). Run it on main
+          # before tagging; it never publishes ci-success.
+          - release-gates
   push:
     branches:
       - main
@@ -27,9 +30,14 @@ on:
   # dispatch; they are skipped on branch pushes and pull requests. The native
   # Linux gate (linux-sandbox-policy) is the only per-push coverage of
   # Linux-only changes and runs on full and test scopes, plus drift/tag events.
-  # Tag pushes still require fresh native containment and dependency checks.
-  # The ordinary test and Clippy matrices can reuse recent successful main
-  # results for the exact commit. Release requires the tag run's ci-success.
+  # The native gates must have passed for the exact tagged commit within 24
+  # hours, either in the tag run itself or beforehand: a successful main push
+  # run plus a successful manual `release-gates` (or full) dispatch run for the
+  # same commit. When both exist the `changes` job reports `pretag_evidence`
+  # and code=false on the tag, every code job skips, and only changes, fmt and
+  # dependency-policy (fresh advisories) run. Any gap runs the full tag CI.
+  # The ordinary test and Clippy matrices can also reuse recent successful
+  # main results alone. Release requires the tag run's ci-success.
   # The weekly run is drift detection: nothing in the repository changed, so
   # it re-runs only what a hosted-runner image, toolchain or advisory update
   # can break on its own. That is dependency-policy (fresh advisories and
@@ -82,11 +90,25 @@ jobs:
   # all report `code=true` and get the full matrix. Skipping work is only ever
   # the result of a diff we successfully computed, or the explicit manual
   # Windows command-family/session-storage scopes below (neither publishes ci-success).
+  #
+  # Two explicit exceptions report code=false. The manual `release-gates`
+  # dispatch runs only the native gates, which opt back in through the
+  # `release_gates` output. A release tag whose exact commit has complete
+  # pre-tag evidence (scripts/tag_ci_evidence.py --pretag) skips the jobs that
+  # evidence covers; `pretag_evidence` carries the proof to ci-success and to
+  # dependency-policy, which still runs fresh on the tag.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     outputs:
       code: ${{ steps.filter.outputs.code || 'true' }}
+      # Explicit opt-in for the manual release-gates scope (code is false then).
+      release_gates: ${{ steps.filter.outputs.release_gates || 'false' }}
+      # Compact JSON proof for a release tag (empty otherwise); see above.
+      pretag_evidence: ${{ steps.filter.outputs.pretag_evidence }}
       # Test-impact scope (mini-agent-m7wn5). Every default fails open: when
       # the scope step is skipped or fails, the full matrix runs.
       scope: ${{ steps.scope.outputs.scope || 'code' }}
@@ -106,6 +128,8 @@ jobs:
           SCOPE: ${{ inputs.scope }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Only a release tag looks up Actions runs (job holds actions: read).
+          GH_TOKEN: ${{ startsWith(github.ref, 'refs/tags/v') && github.token || '' }}
         shell: bash
         run: |
           # One classifier owns the filter and pass-cache exclusions. Missing
@@ -114,6 +138,15 @@ jobs:
             echo "::warning::CI impact classifier unavailable; running the full matrix"
             echo "code=true" >> "$GITHUB_OUTPUT"
           }
+          # The two explicit exceptions below only ever append code=false
+          # (a later output wins) and are the only way a code job is skipped
+          # without a computed diff. The pre-tag lookup never fails the step.
+          if [ "$EVENT" = workflow_dispatch ] && [ "$SCOPE" = release-gates ]; then
+            printf 'code=false\nrelease_gates=true\n' >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$EVENT" = push ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            python3 scripts/tag_ci_evidence.py --pretag || echo "::warning::pre-tag CI evidence lookup failed; running the full tag CI"
+          fi
 
       # Refines code=true: a push or pull request whose every non-docs path is
       # test-only by path gets scope=tests (fmt/policy, Linux clippy and the
@@ -191,6 +224,7 @@ jobs:
             scripts.tests.test_check_package_metadata \
             scripts.tests.test_extract_changelog \
             scripts.tests.test_release_artifacts \
+            scripts.tests.test_release_candidate \
             scripts.tests.test_smoke_package_compliance \
             scripts.tests.test_verify_release_ci
 
@@ -1256,7 +1290,7 @@ jobs:
         run: cargo test --locked --no-run
 
   linux-sandbox-policy:
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
+    if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.release_gates == 'true') && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.scope != 'vscode-dev-deps'
     needs: changes
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -1608,7 +1642,7 @@ jobs:
           if-no-files-found: error
 
   macos-worker-containment-gate:
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
+    if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.release_gates == 'true') && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
     needs: changes
     strategy:
       fail-fast: false
@@ -1948,7 +1982,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_gym_macos -v
 
   windows-general-sandbox-policy:
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope == 'full' || inputs.scope == 'windows-general-sandbox') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
+    if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.release_gates == 'true') && (github.event_name != 'workflow_dispatch' || inputs.scope == 'full' || inputs.scope == 'windows-general-sandbox' || inputs.scope == 'release-gates') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 90
@@ -2099,7 +2133,7 @@ jobs:
           }
 
   windows-worker-containment-gate:
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
+    if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.release_gates == 'true') && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
     needs: changes
     runs-on: windows-latest
     timeout-minutes: 90
@@ -2821,7 +2855,7 @@ jobs:
           }
 
   phase6-cross-platform-gate:
-    if: always() && needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
+    if: always() && (needs.changes.outputs.code == 'true' || needs.changes.outputs.release_gates == 'true') && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && (github.event_name != 'pull_request' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')))
     needs:
       - changes
       - linux-sandbox-policy
@@ -3578,7 +3612,7 @@ jobs:
             grep -Fxq "JS runtime check: PASS (2)"
 
   dependency-policy:
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.full == 'true'
+    if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.pretag_evidence != '') && (github.event_name != 'workflow_dispatch' || inputs.scope != 'windows-general-sandbox') && needs.changes.outputs.full == 'true'
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
