@@ -29,9 +29,44 @@ static PROCESS_CREATION_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(windows)]
 static CREATION_RELEASED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
+/// Unix only: spawns share this lock across `fork`+`exec` (std's `spawn` returns only after
+/// the child has exec'd or failed), while [`executable_write_guard`] takes it exclusively
+/// around the open-write-close of a file that may later be executed. A forked child
+/// therefore can never hold a copy of a writable descriptor to such a file, which would
+/// make `execve` of it fail with `ETXTBSY` until the child's own exec.
+#[cfg(unix)]
+static EXEC_WRITE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 pub(crate) struct CreationGuard {
     #[cfg(windows)]
     _inner: Option<MutexGuard<'static, ()>>,
+    #[cfg(unix)]
+    _shared: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+/// Exclusive guard held while a file that may be executed is open for writing. It excludes
+/// every guarded spawn (all production process terminals take [`creation_guard`]) so no
+/// child can inherit the writable descriptor. Hold it only across synchronous file I/O:
+/// never across an await, and never while spawning or taking [`creation_guard`].
+pub(crate) struct ExecutableWriteGuard {
+    #[cfg(unix)]
+    _exclusive: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+pub(crate) fn executable_write_guard() -> ExecutableWriteGuard {
+    #[cfg(unix)]
+    {
+        ExecutableWriteGuard {
+            // The lock protects no data; poisoning is irrelevant.
+            _exclusive: EXEC_WRITE_LOCK
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ExecutableWriteGuard {}
+    }
 }
 
 #[cfg(windows)]
@@ -62,7 +97,15 @@ pub(crate) fn creation_guard() -> io::Result<CreationGuard> {
             _inner: Some(guard),
         });
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        Ok(CreationGuard {
+            _shared: EXEC_WRITE_LOCK
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Ok(CreationGuard {})
     }
@@ -150,8 +193,9 @@ pub(crate) fn launch_tokio_with_creation_guard_until<R>(
 /// thread's `fork` can briefly duplicate that descriptor into a child that has
 /// not yet reached its own `exec` (which closes close-on-exec descriptors).
 /// The condition clears within microseconds to milliseconds, so a short bounded
-/// retry is the only fully robust remedy: no lock can cover every fork in the
-/// process. Other platforms and other errors are returned unchanged.
+/// retry remains as defence for forks outside the guard (third-party or test code);
+/// published files are written under [`executable_write_guard`]. Other platforms and
+/// other errors are returned unchanged.
 fn retry_text_file_busy<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     #[cfg(target_os = "linux")]
     {
@@ -430,6 +474,52 @@ mod tests {
             "the slow child must still be running when the second spawn succeeds"
         );
         assert!(slow.join().expect("slow thread").status.success());
+    }
+
+    /// While an executable's writable descriptor is open (the guard is held), no guarded spawn
+    /// may start: a fork then could copy that descriptor into a child and make the file's
+    /// first exec fail with ETXTBSY.
+    #[cfg(unix)]
+    #[test]
+    fn guarded_spawn_waits_while_an_executable_write_is_in_progress() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let write = super::executable_write_guard();
+        let (tx, rx) = mpsc::channel();
+        let spawner = std::thread::spawn(move || {
+            let status = Command::new("true")
+                .stdin(Stdio::null())
+                .status_guarded()
+                .expect("spawn after the write completes");
+            tx.send(status.success()).unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "a guarded spawn must not start while the executable write guard is held"
+        );
+        drop(write);
+        assert!(rx.recv_timeout(Duration::from_secs(30)).unwrap());
+        spawner.join().unwrap();
+    }
+
+    /// Writers wait for a spawn in flight, so the guard is exclusive in both directions.
+    #[cfg(unix)]
+    #[test]
+    fn executable_write_waits_for_a_guarded_spawn_in_flight() {
+        let spawn_guard = super::creation_guard().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _write = super::executable_write_guard();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err()
+        );
+        drop(spawn_guard);
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        writer.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]
