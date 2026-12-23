@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="assets/mini-agent-logo.png" alt="mini-agent" width="760">
-</p>
+
 
 # mini-agent
 
