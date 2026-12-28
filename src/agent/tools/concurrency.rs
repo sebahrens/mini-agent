@@ -223,6 +223,19 @@ impl Lane {
     }
 }
 
+/// Probe the actual lock while a decorated test tool is executing. No other
+/// calls may queue on this test lane, since a waiting writer blocks new readers.
+#[cfg(all(test, feature = "hooks"))]
+pub(crate) fn test_lane_allows_another_reader() -> bool {
+    LANE.with(|slot| {
+        assert!(
+            slot.lane.rw.try_write().is_err(),
+            "tool ran without a lease"
+        );
+        slot.lane.rw.try_read().is_ok()
+    })
+}
+
 /// Re-derive the calling tool's lease from the arguments that will actually
 /// run. A `PreToolUse` hook may rewrite a call after it was admitted on the
 /// lane its original arguments needed; a read that became a write must not
