@@ -2545,7 +2545,7 @@ narration is returned with [partial: cancelled ...] and explicit statuses.")
                 pool_weak: pool_weak.clone(),
                 spend_profile,
                 resume_history,
-                resume_store,
+                resume_store: resume_store.clone(),
                 resume_agent_type,
                 #[cfg(feature = "archmd")]
                 architecture,
@@ -2578,6 +2578,7 @@ narration is returned with [partial: cancelled ...] and explicit statuses.")
                             Some(cancel_scope),
                         )
                         .await;
+                        resume_store.flush().await;
                         #[cfg(feature = "mcp")]
                         shared_mcp.shutdown_off_path();
                         let failed = report.failed();
@@ -2596,6 +2597,7 @@ narration is returned with [partial: cancelled ...] and explicit statuses.")
         let report =
             execute_tasks_with_budget(prompts, limits, executor, result_notice, Some(live_budget))
                 .await;
+        resume_store.flush().await;
         if let Some(pool) = &task_pool {
             pool.record_foreground(task_label, report.failed(), details_sink.take());
         }

@@ -470,9 +470,17 @@ impl Drop for GroupKill {
     }
 }
 
+fn read_blocking_output(stdout: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut output = Vec::new();
+    stdout
+        .take(MAX_OUTPUT_BYTES as u64 + 1)
+        .read_to_end(&mut output)?;
+    Ok(output)
+}
+
 fn run_blocking(credential: &CommandCredential) -> Result<String, String> {
     use crate::process_creation::StdCommandCreationExt as _;
-    use std::io::Read as _;
     use std::process::{Command, Stdio};
     let spec = &credential.spec;
     let mut command = Command::new(&spec.command[0]);
@@ -490,16 +498,12 @@ fn run_blocking(credential: &CommandCredential) -> Result<String, String> {
         .spawn_guarded()
         .map_err(|error| credential.failure(&format!("could not start ({:?})", error.kind())))?;
     let group = GroupKill::new(Some(child.id()));
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    let stdout = child.stdout.take().expect("piped stdout");
     let (sender, receiver) = std::sync::mpsc::channel();
     // Never joined: a descendant that escaped the group and still holds the
     // pipe only keeps this detached thread alive, not the caller.
     std::thread::spawn(move || {
-        let mut output = Vec::new();
-        let _ = (&mut stdout)
-            .take(MAX_OUTPUT_BYTES as u64 + 1)
-            .read_to_end(&mut output);
-        let _ = sender.send(output);
+        let _ = sender.send(read_blocking_output(stdout));
     });
     let deadline = Instant::now() + spec.timeout();
     let timed_out =
@@ -531,6 +535,7 @@ fn run_blocking(credential: &CommandCredential) -> Result<String, String> {
     if !status.success() {
         return Err(credential.failure(&exit_reason(status)));
     }
+    let output = output.map_err(|_| credential.failure("output could not be read"))?;
     credential_from_output(&output).map_err(|reason| credential.failure(reason))
 }
 
@@ -767,6 +772,22 @@ mod tests {
             ttl_secs: Some(0),
             timeout_secs: Some(5),
         }
+    }
+
+    #[test]
+    fn blocking_reader_rejects_partial_credentials_on_io_failure() {
+        use std::io::Read;
+        struct FailedPipe;
+        impl Read for FailedPipe {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let reader = b"partial-token".as_slice().chain(FailedPipe);
+        assert_eq!(
+            read_blocking_output(reader).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

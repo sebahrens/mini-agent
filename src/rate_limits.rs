@@ -147,8 +147,17 @@ pub(crate) fn parse<'a>(
             "limit" => slot.limit = number,
             "remaining" => slot.remaining = number,
             "used_percent" => slot.used_percent = number,
-            "reset" => slot.reset = Some(value.to_string()),
-            "reset_after_seconds" => slot.reset = number.map(|s| format!("in {}s", trim(s))),
+            "reset"
+                if crate::retry::parse_go_duration(value).is_some()
+                    || value.parse::<jiff::Timestamp>().is_ok() =>
+            {
+                slot.reset = Some(value.to_string());
+            }
+            "reset_after_seconds" => {
+                slot.reset = number
+                    .filter(|s| *s >= 0.0)
+                    .map(|s| format!("in {}s", trim(s)));
+            }
             _ => {}
         }
     }
@@ -284,5 +293,28 @@ mod tests {
     #[test]
     fn unrelated_headers_yield_no_snapshot() {
         assert!(parse("h", [("content-type", "x"), ("set-cookie", "a=b")]).is_none());
+    }
+
+    #[test]
+    fn invalid_reset_headers_are_omitted_from_reports() {
+        let snapshot = parse(
+            "gateway",
+            [
+                ("x-ratelimit-remaining-tokens", "25"),
+                ("x-ratelimit-reset-tokens", "opaque-value"),
+                ("anthropic-ratelimit-requests-remaining", "10"),
+                ("anthropic-ratelimit-requests-reset", "another-value"),
+                ("x-codex-primary-used-percent", "95"),
+                ("x-codex-primary-reset-after-seconds", "-1"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(snapshot.buckets.len(), 3);
+        assert!(snapshot.buckets.iter().all(|bucket| bucket.reset.is_none()));
+        assert!(
+            report_lines(&[snapshot])
+                .iter()
+                .all(|line| !line.contains("resets"))
+        );
     }
 }

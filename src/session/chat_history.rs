@@ -37,7 +37,7 @@ struct ParsedHistory {
     entries: Vec<ChatHistoryEntry>,
     format: HistoryFormat,
     corrupt: bool,
-    original: String,
+    original: Vec<u8>,
 }
 
 static HISTORY_FILE_STATES: OnceLock<Mutex<HashMap<PathBuf, HistoryFileState>>> = OnceLock::new();
@@ -220,14 +220,14 @@ fn append_line_to_file(path: &Path, line: &str) -> anyhow::Result<()> {
 
 fn read_history_document(path: &Path) -> anyhow::Result<ParsedHistory> {
     let mut file = crate::fs::open_private_file(path)?;
-    let mut original = String::new();
-    file.read_to_string(&mut original)?;
+    let mut original = Vec::new();
+    file.read_to_end(&mut original)?;
     Ok(parse_history_document(original))
 }
 
-fn parse_history_document(original: String) -> ParsedHistory {
-    if is_legacy_json_format(&original) {
-        return match serde_json::from_str::<Vec<ChatHistoryEntry>>(&original) {
+fn parse_history_document(original: Vec<u8>) -> ParsedHistory {
+    if original.trim_ascii_start().starts_with(b"[") {
+        return match serde_json::from_slice::<Vec<ChatHistoryEntry>>(&original) {
             Ok(entries) => ParsedHistory {
                 entries,
                 format: HistoryFormat::LegacyArray,
@@ -245,7 +245,13 @@ fn parse_history_document(original: String) -> ParsedHistory {
 
     let mut entries = Vec::new();
     let mut corrupt = false;
-    for line in original.lines() {
+    // An interrupted append can split a multi-byte character. Validate each
+    // line independently so adjacent records remain recoverable.
+    for line in original.split(|&byte| byte == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            corrupt = true;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -279,9 +285,9 @@ fn trim_to_recent(entries: &mut Vec<ChatHistoryEntry>, max_entries: usize) {
     }
 }
 
-fn backup_corrupt_history(path: &Path, original: &str) -> anyhow::Result<()> {
+fn backup_corrupt_history(path: &Path, original: &[u8]) -> anyhow::Result<()> {
     let backup = path.with_extension("json.bak");
-    storage::atomic_write(&backup, original)?;
+    crate::fs::private_atomic_write_sync(&backup, original)?;
     tracing::warn!("chat history was corrupt, backed up to {:?}", backup);
     Ok(())
 }
@@ -308,14 +314,16 @@ fn load_history_from_path(
         state.full_scans += 1;
     }
     let mut entries = parsed.entries;
+    let mut on_disk_count = entries.len();
     trim_to_recent(&mut entries, max_entries);
     if parsed.format == HistoryFormat::LegacyArray || parsed.corrupt {
         if parsed.corrupt {
             backup_corrupt_history(path, &parsed.original)?;
         }
         storage::atomic_write(path, &serialize_jsonl(&entries)?)?;
+        on_disk_count = entries.len();
     }
-    state.entry_count = entries.len();
+    state.entry_count = on_disk_count;
     state.observed = file_stamp(path)?;
     Ok(entries)
 }
@@ -326,12 +334,6 @@ pub fn load_history() -> anyhow::Result<Vec<ChatHistoryEntry>> {
     }
     let path = chat_history_path();
     load_history_from_path(&path, MAX_CHAT_HISTORY_ENTRIES)
-}
-
-/// Detect if content is legacy JSON array (starts with '[') vs JSONL.
-fn is_legacy_json_format(content: &str) -> bool {
-    let trimmed = content.trim();
-    trimmed.starts_with('[')
 }
 
 #[cfg(test)]
@@ -393,6 +395,29 @@ mod tests {
             file_size < compaction_bound,
             "history file grew to {file_size} bytes, above the {compaction_bound}-byte compaction bound"
         );
+    }
+
+    #[test]
+    fn alternating_capped_reads_and_appends_keep_history_bounded() {
+        const TEST_LIMIT: usize = 3;
+        let temp = private_temp_dir();
+        let path = temp.path().join("chat_history.json");
+        for index in 0..15 {
+            append_entry_to_path(
+                &path,
+                &ChatHistoryEntry {
+                    content: format!("entry-{index}"),
+                    timestamp: "2026-07-29T00:00:00Z".into(),
+                },
+                TEST_LIMIT,
+            )
+            .unwrap();
+            let entries = load_history_from_path(&path, TEST_LIMIT).unwrap();
+            assert_eq!(entries.len(), (index + 1).min(TEST_LIMIT));
+            assert_eq!(entries.last().unwrap().content, format!("entry-{index}"));
+            let on_disk = std::fs::read_to_string(&path).unwrap();
+            assert!(on_disk.lines().count() <= 2 * TEST_LIMIT);
+        }
     }
 
     #[test]
@@ -485,6 +510,43 @@ mod tests {
                 .contains("invalid json"),
             "the active file should be repaired after backup"
         );
+    }
+
+    #[test]
+    fn torn_utf8_append_preserves_valid_history_and_original_bytes() {
+        let temp = private_temp_dir();
+        let old = ChatHistoryEntry {
+            content: "before the crash".into(),
+            timestamp: "2026-07-29T00:00:00Z".into(),
+        };
+        let new = ChatHistoryEntry {
+            content: "after the crash".into(),
+            timestamp: "2026-07-29T00:00:01Z".into(),
+        };
+        let mut torn = super::serialize_jsonl(std::slice::from_ref(&old))
+            .unwrap()
+            .into_bytes();
+        torn.extend_from_slice(b"{\"content\":\"\xf0\x9f");
+
+        // Either operation may be the first to encounter the torn record.
+        for load_first in [false, true] {
+            let path = temp.path().join(format!("chat_history_{load_first}.json"));
+            std::fs::write(&path, &torn).unwrap();
+            if load_first {
+                let recovered = load_history_from_path(&path, 100).unwrap();
+                assert_eq!(recovered.len(), 1);
+                assert_eq!(recovered[0].content, old.content);
+            }
+            append_entry_to_path(&path, &new, 100).unwrap();
+            let recovered = load_history_from_path(&path, 100).unwrap();
+            assert_eq!(recovered.len(), 2);
+            assert_eq!(recovered[0].content, old.content);
+            assert_eq!(recovered[1].content, new.content);
+            assert_eq!(
+                std::fs::read(path.with_extension("json.bak")).unwrap(),
+                torn
+            );
+        }
     }
 
     #[test]

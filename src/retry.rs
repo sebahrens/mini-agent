@@ -283,48 +283,48 @@ pub(crate) fn parse_body_retry_hint(message: &str) -> Option<Duration> {
 /// (RFC 3339 instants) and OpenAI `x-ratelimit-reset-*` (durations such as
 /// `1s`, `6m0s`, `20ms`). A bucket whose sibling `*-remaining` header still
 /// shows capacity is not what blocked the request, so a per-minute token limit
-/// does not wait out a daily request window; when no bucket reports as
-/// exhausted, every reset counts.
+/// does not wait out a daily request window. Resets with unknown remaining
+/// capacity are a fallback, followed by resets with known capacity.
 fn rate_limit_reset(headers: &http::HeaderMap, now: SystemTime) -> Option<Duration> {
-    let latest = |only_exhausted: bool| {
-        headers
-            .iter()
-            .filter_map(|(name, value)| {
-                let name = name.as_str();
-                let value = value.to_str().ok()?.trim();
-                let remaining_name =
-                    if name.starts_with("anthropic-ratelimit-") && name.ends_with("-reset") {
-                        format!("{}-remaining", name.strip_suffix("-reset")?)
-                    } else if let Some(bucket) = name.strip_prefix("x-ratelimit-reset-") {
-                        format!("x-ratelimit-remaining-{bucket}")
-                    } else {
-                        return None;
-                    };
-                if only_exhausted
-                    && headers
-                        .get(remaining_name.as_str())
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<f64>().ok())
-                        .is_some_and(|remaining| remaining > 0.0)
-                {
-                    return None;
-                }
-                if name.starts_with("anthropic-ratelimit-") {
-                    let instant = value.parse::<jiff::Timestamp>().ok()?;
-                    let instant = SystemTime::UNIX_EPOCH
-                        + Duration::from_millis(u64::try_from(instant.as_millisecond()).ok()?);
-                    Some(instant.duration_since(now).unwrap_or_default())
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.as_str();
+            let value = value.to_str().ok()?.trim();
+            let remaining_name =
+                if name.starts_with("anthropic-ratelimit-") && name.ends_with("-reset") {
+                    format!("{}-remaining", name.strip_suffix("-reset")?)
+                } else if let Some(bucket) = name.strip_prefix("x-ratelimit-reset-") {
+                    format!("x-ratelimit-remaining-{bucket}")
                 } else {
-                    parse_go_duration(value)
-                }
-            })
-            .max()
-    };
-    latest(true).or_else(|| latest(false))
+                    return None;
+                };
+            let remaining = headers
+                .get(remaining_name.as_str())
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|remaining| remaining.is_finite());
+            let priority = match remaining {
+                Some(remaining) if remaining <= 0.0 => 2,
+                None => 1,
+                Some(_) => 0,
+            };
+            let wait = if name.starts_with("anthropic-ratelimit-") {
+                let instant = value.parse::<jiff::Timestamp>().ok()?;
+                let instant = SystemTime::UNIX_EPOCH
+                    + Duration::from_millis(u64::try_from(instant.as_millisecond()).ok()?);
+                Some(instant.duration_since(now).unwrap_or_default())
+            } else {
+                parse_go_duration(value)
+            }?;
+            Some((priority, wait))
+        })
+        .max()
+        .map(|(_, wait)| wait)
 }
 
 /// A Go-style duration (`1h2m3.5s`, `250ms`, `6m0s`) or plain seconds.
-fn parse_go_duration(value: &str) -> Option<Duration> {
+pub(crate) fn parse_go_duration(value: &str) -> Option<Duration> {
     if let Ok(seconds) = value.parse::<f64>() {
         return (seconds.is_finite() && seconds >= 0.0)
             .then(|| Duration::from_secs_f64(seconds.min(1e9)));
@@ -1279,6 +1279,24 @@ mod tests {
         );
         assert_eq!(
             provider_retry_hint(&openai, now),
+            Some(Duration::from_secs(20))
+        );
+    }
+
+    #[test]
+    fn exhausted_bucket_reset_takes_precedence_over_unknown_capacity() {
+        let error = hinted(
+            429,
+            &[
+                ("x-ratelimit-reset-requests", "6m0s"),
+                ("x-ratelimit-reset-tokens", "20s"),
+                ("x-ratelimit-remaining-tokens", "0"),
+                ("x-ratelimit-reset-input-tokens", "2m"),
+                ("x-ratelimit-remaining-input-tokens", "NaN"),
+            ],
+        );
+        assert_eq!(
+            provider_retry_hint(&error, SystemTime::now()),
             Some(Duration::from_secs(20))
         );
     }

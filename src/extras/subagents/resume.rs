@@ -326,17 +326,20 @@ impl ResumeStore {
 
     /// Write pending changes now, blocking the calling thread.
     fn flush_blocking(&self) {
+        // Join a writer that already claimed the dirty bit before returning.
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return;
         }
         let limits = *self.limits.lock().unwrap_or_else(|e| e.into_inner());
-        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         self.persist_locked(&mut children, limits);
     }
 
     /// Write pending changes on the blocking pool and wait for it.
-    #[cfg(test)]
     pub(crate) async fn flush(self: &Arc<Self>) {
+        if self.persist.is_none() {
+            return;
+        }
         let store = self.clone();
         let _ = tokio::task::spawn_blocking(move || store.flush_blocking()).await;
     }
@@ -429,8 +432,8 @@ impl ResumeStore {
             out.push(b'}');
             Some(Arc::new(out))
         });
-        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
         children.push_back(Entry {
             child: StoredChild {
                 id: id.clone(),
@@ -671,6 +674,23 @@ mod tests {
         );
         let restored = ResumeStore::persistent(path);
         assert!(ids.iter().all(|id| restored.get(id).is_some()));
+    }
+
+    #[tokio::test]
+    async fn completion_flush_persists_children_without_a_debounce_timer() {
+        let (_dir, path) = store_file("resume-completion-flush");
+        let store = Arc::new(ResumeStore::persistent(path.clone()));
+        let Insert::Stored { id, .. } = store.insert_deferred(
+            ResumeLimits::default(),
+            None,
+            vec![Message::user("remember this conversation")],
+        ) else {
+            panic!("stored");
+        };
+
+        assert!(!path.exists());
+        store.flush().await;
+        assert!(ResumeStore::persistent(path).get(&id).is_some());
     }
 
     fn restorable_ids_at(path: &Path) -> Vec<String> {
