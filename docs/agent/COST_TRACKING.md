@@ -133,6 +133,11 @@ shared logical-session account. `src/spend/run.rs` carries an explicit request
 profile through owned async tasks and exact SDK tool extensions. Primary, repair,
 subagent, side-question, advisor, title, judge, compaction and generated Git-proposal
 requests use the same account with their own captured requested model and prices.
+With the optional `advisor` feature, the headless JSON and stream-json result includes
+the advisor's reported usage and receipt cost for that turn. The executor and advisor
+can have different prices. Reporting the combined total does not charge the account
+again, and a subsequent input turn starts with zero advisor usage.
+
 No process-wide mutable request registry is used. Each SDK invocation retains a minted
 request guard in its own hook scratchpad. The HTTP adapter captures that guard
 before dispatch and marks only a successful completion response as opened. A

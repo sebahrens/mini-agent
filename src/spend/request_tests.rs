@@ -922,6 +922,88 @@ async fn usd_budget_native_advisor_receipt_is_retained_and_next_request_refused(
     assert_eq!(row["kind"], "advisor");
 }
 
+#[cfg(feature = "advisor")]
+#[tokio::test]
+async fn headless_advisor_usage_and_cost_are_scoped_to_each_result() {
+    let root = crate::tests::OwnedTestDirectory::new("headless-advisor-cost");
+    let wire = Wire::new(vec![Some(response("guidance", false)); 3]).await;
+    let (client, cfg) = wire.client();
+    let session_id = "headless-advisor-session";
+    let ledger = Arc::new(Ledger::new(root.path()));
+    let account = Account::new(session_id, None, 0.0).unwrap();
+
+    for (advisor_calls, reported_main_cost) in [(2, 19_000), (1, 0), (0, 0)] {
+        super::run::with_headless_advisor_usage(session_id, async {
+            let run = Run::fixture(
+                account.clone(),
+                ledger.clone(),
+                session_id,
+                PriceSnapshot::capture(Some((1.0, 2.0)), Default::default(), false),
+            );
+            let advisor = run.with_captured_profile(
+                "cost-wire",
+                "fixture",
+                run.prices,
+                &cfg,
+                RequestKind::Advisor,
+            );
+            for _ in 0..advisor_calls {
+                let answer = super::run::scope(
+                    Some(advisor.clone()),
+                    crate::extras::advisor::run_advisor_completion(
+                        client.completion_model("fixture"),
+                        "question",
+                        &[],
+                        1,
+                        "fixture",
+                        &cfg,
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(answer, "guidance");
+            }
+            let main = crate::event::UsageDelta {
+                input_tokens: 20,
+                output_tokens: 5,
+                total_tokens: 25,
+                reported_cost_nano_usd: reported_main_cost,
+                ..Default::default()
+            };
+            let json = crate::print::render_headless_json(
+                root.path(),
+                "answer",
+                &[],
+                main.into(),
+                Vec::new(),
+                crate::print::HeadlessPricing {
+                    anthropic_native: false,
+                    input_token_cost: 4.0,
+                    output_token_cost: 8.0,
+                    prices_known: true,
+                    cache_prices: Default::default(),
+                },
+                crate::print::HeadlessStopReason::Completed,
+                #[cfg(feature = "goal")]
+                None,
+            )
+            .unwrap();
+            let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(result["usage"]["input_tokens"], 20 + 50 * advisor_calls);
+            assert_eq!(result["usage"]["output_tokens"], 5 + 10 * advisor_calls);
+            assert_eq!(result["usage"]["total_tokens"], 25 + 60 * advisor_calls);
+            let expected = main.reported_cost().unwrap_or(0.00012) + 0.00007 * advisor_calls as f64;
+            assert!((result["total_cost_usd"].as_f64().unwrap() - expected).abs() < 1e-12);
+            assert_eq!(result["cost"], result["total_cost_usd"]);
+        })
+        .await;
+    }
+    assert_eq!(wire.calls.load(Ordering::Acquire), 3);
+    let total = ledger.summary().unwrap().all_time;
+    assert_eq!(total.records, 3);
+    assert!((total.known_cost - 0.00021).abs() < 1e-12);
+}
+
 #[tokio::test]
 async fn usd_budget_native_primary_missing_usage_is_settled_at_the_request_bound() {
     for case in 0..5 {

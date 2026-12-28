@@ -3366,20 +3366,27 @@ impl Startup {
         let output_format = self.cli.output_format();
         let root = self.workspace.root().to_path_buf();
         let identity = (self.session.id.to_string(), self.session.name.to_string());
-        let result = heap_future(|| self.dispatch_print_inner()).await;
-        if let Err(error) = &result
-            && output_format != OutputFormat::Text
-            && !crate::print::headless_result_emitted()
-        {
-            crate::print::emit_headless_failure(
-                &self.cli,
-                &root,
-                &error.to_string(),
-                Some((&identity.0, &identity.1)),
-            )
-            .await?;
+        let dispatch = async {
+            let result = heap_future(|| self.dispatch_print_inner()).await;
+            if let Err(error) = &result
+                && output_format != OutputFormat::Text
+                && !crate::print::headless_result_emitted()
+            {
+                crate::print::emit_headless_failure(
+                    &self.cli,
+                    &root,
+                    &error.to_string(),
+                    Some((&identity.0, &identity.1)),
+                )
+                .await?;
+            }
+            result
+        };
+        #[cfg(feature = "advisor")]
+        if output_format != OutputFormat::Text {
+            return crate::spend::run::with_headless_advisor_usage(&identity.0, dispatch).await;
         }
-        result
+        dispatch.await
     }
 
     /// A `set_model` control request, applied between turns: switches the

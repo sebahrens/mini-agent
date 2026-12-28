@@ -43,6 +43,8 @@ pub(crate) struct Run {
     tracking_detail: Arc<std::sync::Mutex<Option<String>>>,
     sdk_request: Arc<std::sync::Mutex<std::sync::Weak<SdkRequest>>>,
     accepted_usage: Arc<std::sync::Mutex<UsageDelta>>,
+    #[cfg(feature = "advisor")]
+    headless_advisor: Option<HeadlessAdvisorUsage>,
     #[cfg(feature = "subagents")]
     background_observation: Option<crate::session::background_observation::JobObservation>,
     #[cfg(feature = "subagents")]
@@ -50,6 +52,80 @@ pub(crate) struct Run {
 }
 
 tokio::task_local! { static CURRENT: Option<Run>; }
+
+/// One headless result's advisor receipts. Runs capture the collector before
+/// crossing into SDK workers so the report has the same request scope as the
+/// ledger without reading historical rows or reusing a session-wide total.
+#[cfg(feature = "advisor")]
+#[derive(Clone)]
+struct HeadlessAdvisorUsage {
+    session_id: Arc<str>,
+    total: Arc<std::sync::Mutex<HeadlessAdvisorTotals>>,
+}
+
+#[cfg(feature = "advisor")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HeadlessAdvisorTotals {
+    pub(crate) usage: UsageDelta,
+    pub(crate) cost: f64,
+    pub(crate) unpriced: bool,
+}
+
+#[cfg(feature = "advisor")]
+tokio::task_local! { static HEADLESS_ADVISOR: HeadlessAdvisorUsage; }
+
+#[cfg(feature = "advisor")]
+pub(crate) async fn with_headless_advisor_usage<F: std::future::Future>(
+    session_id: &str,
+    future: F,
+) -> F::Output {
+    HEADLESS_ADVISOR
+        .scope(
+            HeadlessAdvisorUsage {
+                session_id: session_id.into(),
+                total: Default::default(),
+            },
+            future,
+        )
+        .await
+}
+
+#[cfg(feature = "advisor")]
+pub(crate) fn headless_advisor_usage() -> HeadlessAdvisorTotals {
+    HEADLESS_ADVISOR
+        .try_with(|report| *report.total.lock().unwrap_or_else(|e| e.into_inner()))
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "advisor")]
+impl HeadlessAdvisorUsage {
+    fn capture(session_id: &str) -> Option<Self> {
+        HEADLESS_ADVISOR
+            .try_with(|report| (report.session_id.as_ref() == session_id).then(|| report.clone()))
+            .ok()
+            .flatten()
+    }
+
+    fn record(&self, receipt: &Receipt) {
+        let row = &receipt.row;
+        if row.kind != RequestKind::Advisor || row.estimated || !row.usage_reported {
+            return;
+        }
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        total.usage = total.usage.saturating_add(row.usage);
+        match row.cost {
+            Some(cost) => {
+                let sum = total.cost + cost;
+                if sum.is_finite() {
+                    total.cost = sum;
+                } else {
+                    total.unpriced = true;
+                }
+            }
+            None => total.unpriced = true,
+        }
+    }
+}
 
 /// Whether runs built from `cfg` refuse an unaffordable request before
 /// sending it: always in production, and in tests unless a micro-dollar
@@ -103,6 +179,8 @@ impl Run {
             tracking_detail: Default::default(),
             sdk_request: Default::default(),
             accepted_usage: Default::default(),
+            #[cfg(feature = "advisor")]
+            headless_advisor: HeadlessAdvisorUsage::capture(session_id),
             #[cfg(feature = "subagents")]
             background_observation: None,
             #[cfg(feature = "subagents")]
@@ -225,6 +303,8 @@ impl Run {
             tracking_detail: Default::default(),
             sdk_request: Default::default(),
             accepted_usage: Default::default(),
+            #[cfg(feature = "advisor")]
+            headless_advisor: HeadlessAdvisorUsage::capture(&session.id),
             #[cfg(feature = "subagents")]
             background_observation: None,
             #[cfg(feature = "subagents")]
@@ -277,6 +357,8 @@ impl Run {
             tracking_detail: Default::default(),
             sdk_request: Default::default(),
             accepted_usage: Default::default(),
+            #[cfg(feature = "advisor")]
+            headless_advisor: None,
             #[cfg(feature = "subagents")]
             background_observation: None,
             #[cfg(feature = "subagents")]
@@ -604,6 +686,12 @@ impl Run {
     }
     fn observe_receipt(&self, receipt: &Receipt) {
         let accounted = self.account.observe(receipt);
+        #[cfg(feature = "advisor")]
+        if matches!(&accounted, Ok(true))
+            && let Some(report) = &self.headless_advisor
+        {
+            report.record(receipt);
+        }
         if accounted.is_err() {
             self.account.tracking_failed();
         }

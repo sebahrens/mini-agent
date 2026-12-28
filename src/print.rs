@@ -3101,6 +3101,21 @@ pub(crate) fn render_headless_json(
         .into_iter()
         .collect();
     let cost = pricing.cost(usage);
+    let cost_unpriced = pricing.is_unpriced() && usage.reported_cost_nano_usd == 0;
+    // Advisor calls already carry their own captured receipt prices. Apply
+    // main-model pricing before merging the advisor tokens into the report.
+    #[cfg(feature = "advisor")]
+    let (usage, cost, cost_unpriced) = {
+        let advisor = crate::spend::run::headless_advisor_usage();
+        let usage = crate::event::UsageDelta::from(usage)
+            .saturating_add(advisor.usage)
+            .into();
+        (
+            usage,
+            cost + advisor.cost,
+            cost_unpriced || advisor.unpriced,
+        )
+    };
     let cost = if cost.is_finite() { cost } else { 0.0 };
     let (permission_denials, omitted) = take_permission_denials();
     serde_json::to_string(&HeadlessJsonOutput {
@@ -3119,7 +3134,7 @@ pub(crate) fn render_headless_json(
             .filter(|message| matches!(message, Message::Assistant { .. }))
             .count() as u64,
         is_error: stop_reason.is_error(),
-        cost_unpriced: pricing.is_unpriced() && usage.reported_cost_nano_usd == 0,
+        cost_unpriced,
         stop_reason,
         permission_denials,
         permission_denials_truncated: omitted > 0,
