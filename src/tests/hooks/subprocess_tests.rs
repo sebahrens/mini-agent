@@ -165,6 +165,9 @@ fn sandbox_readiness_signal_is_removed_before_interpreting_hook_output() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn seatbelt_readiness_distinguishes_missing_target_from_started_hook() {
+    // Hook preparation runs on a blocking thread and derives its Seatbelt
+    // cache and private paths from the test process environment.
+    let _process_env = crate::tests::ScopedProcessEnv::set(&[]);
     let policy = HookPolicy::new(HookTrust::Sandboxed, "seatbelt", BTreeMap::new());
     let (ctx, lease) = bound_context(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
     let args = vec!["hook-started".to_string()];
@@ -178,7 +181,13 @@ async fn seatbelt_readiness_distinguishes_missing_target_from_started_hook() {
         &lease,
     )
     .await;
-    assert_eq!(started.status, HookStatus::Completed);
+    assert_eq!(
+        started.status,
+        HookStatus::Completed,
+        "successful Seatbelt control: {:?}, stderr: {}",
+        started.diagnostics,
+        String::from_utf8_lossy(&started.stderr),
+    );
     assert!(started.started);
     assert_eq!(started.exit_code, Some(0));
     assert_eq!(started.stdout, b"hook-started\n");
@@ -199,7 +208,13 @@ async fn seatbelt_readiness_distinguishes_missing_target_from_started_hook() {
     )
     .await;
 
-    assert_eq!(output.status, HookStatus::PolicyDenied);
+    assert_eq!(
+        output.status,
+        HookStatus::PolicyDenied,
+        "missing-target Seatbelt control: {:?}, stderr: {}",
+        output.diagnostics,
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(!output.started);
     assert_eq!(output.exit_code, None);
     assert_eq!(
