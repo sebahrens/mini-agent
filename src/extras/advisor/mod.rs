@@ -1,3 +1,6 @@
+mod escalation;
+pub(crate) use escalation::EscalationHook;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -430,24 +433,14 @@ impl Tool for AdvisorTool {
             .and_then(|g| g.as_ref().map(|c| c.human_handoff))
             .unwrap_or(false);
 
-        if human_handoff {
-            "Consult the user for strategic guidance. \
-Call this before substantive work, before writing, before committing to an \
-interpretation, when stuck, or when considering a change of approach. \
-The user sees your full conversation so far. \
-Describe your question clearly — include relevant context, what you're \
-trying to do, what you've tried, and what you need guidance on."
-                .to_string()
+        let target = if human_handoff {
+            "Ask the user for guidance. Explain what you tried and what decision you need."
         } else {
-            "Consult an expert advisor model for strategic guidance. \
-The advisor receives a size-limited transcript of your conversation \
-(the oldest and newest parts) automatically. \
-Call this before substantive work, before writing, before committing to an \
-interpretation, when stuck, or when considering a change of approach. \
-Describe your question clearly — the advisor already sees the \
-transcript, so focus your question on the specific decision you need help with."
-                .to_string()
-        }
+            "Ask the advisor model a focused question. It receives a bounded transcript automatically."
+        };
+        format!(
+            "{target} Consult when explicitly requested, when evidence leaves a consequential decision unresolved, or when you are stuck after trying a reasonable approach. Handle routine work, straightforward edits and obvious fixes yourself. If automatic guidance was just provided, use it before asking again."
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {

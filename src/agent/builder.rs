@@ -2283,8 +2283,14 @@ pub(crate) async fn build_agent_inner_with_snapshot<M: CompletionModel + 'static
         tool_result_spills,
     ));
     #[cfg(feature = "advisor")]
-    if registered_tools.contains(&"advisor") {
-        builder = builder.add_hook(crate::extras::advisor::AdvisorContextHook);
+    let escalation = registered_tools
+        .contains(&"advisor")
+        .then(|| crate::extras::advisor::EscalationHook::new(cli.is_headless() && !cli.quiet));
+    #[cfg(feature = "advisor")]
+    if let Some(hook) = &escalation {
+        builder = builder
+            .add_hook(crate::extras::advisor::AdvisorContextHook)
+            .add_hook(hook.clone());
     }
     builder = builder.add_hook(crate::context::instructions::WorkspaceInstructionHook(
         instructions,
@@ -2299,6 +2305,10 @@ pub(crate) async fn build_agent_inner_with_snapshot<M: CompletionModel + 'static
         Some(tools) => builder.tools(tools).build(),
         None => builder.build(),
     };
+    #[cfg(feature = "advisor")]
+    if let Some(hook) = escalation {
+        hook.bind(agent.tool_server_handle.downgrade());
+    }
     #[cfg(feature = "mcp")]
     if search_registered {
         search_binding

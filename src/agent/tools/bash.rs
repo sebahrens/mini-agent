@@ -246,6 +246,12 @@ impl<M: rig::completion::CompletionModel> rig::agent::AgentHook<M> for ShellCall
     }
 }
 
+/// Only real unsuccessful foreground exits count toward advisor escalation.
+/// An exit-code-looking line printed by the child is never a failure signal.
+#[cfg(feature = "advisor")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FailedShellExit;
+
 /// Immutable observation of the actual foreground child, before display limits,
 /// permission coaching or hooks rewrite model-visible text. Payload is bounded;
 /// consumers must require complete successful output before interpreting it.
@@ -550,17 +556,23 @@ impl Tool for ShellTool {
         self.before_command().await;
         self.execute(args)
             .await
-            .map(|(text, _)| self.with_job_notices(text))
+            .map(|(text, _, _)| self.with_job_notices(text))
     }
-    #[cfg(any(feature = "git-worktree", test))]
+    #[cfg(any(feature = "git-worktree", feature = "advisor", test))]
     async fn call_structured(
         &self,
         args: BashArgs,
         _extensions: &rig::tool::ToolCallExtensions,
     ) -> Result<rig::tool::ToolReturn<String>, ToolError> {
         self.before_command().await;
-        self.execute(args).await.map(|(text, metadata)| {
+        self.execute(args).await.map(|(text, metadata, _failed)| {
             let result = rig::tool::ToolReturn::success(self.with_job_notices(text));
+            #[cfg(feature = "advisor")]
+            let result = if _failed {
+                result.with_extension(FailedShellExit)
+            } else {
+                result
+            };
             match metadata {
                 Some(metadata) => result.with_extension(metadata),
                 None => result,
@@ -596,7 +608,7 @@ impl ShellTool {
     async fn execute_escalated(
         &self,
         mut args: BashArgs,
-    ) -> Result<(String, Option<ForegroundResult>), ToolError> {
+    ) -> Result<(String, Option<ForegroundResult>, bool), ToolError> {
         if !self.allow_escalation {
             return Err(ToolError::Msg(
                 "sandbox escalation is disabled: shell-allow-escalation is off (or sandbox-required is set)"
@@ -654,17 +666,18 @@ impl ShellTool {
             job_scope: self.job_scope.clone(),
         };
         args.escalate = false;
-        let (text, metadata) = Box::pin(tool.execute(args)).await?;
+        let (text, metadata, failed) = Box::pin(tool.execute(args)).await?;
         Ok((
             format!("[sandbox escalated: ran without the sandbox after user approval]\n{text}"),
             metadata,
+            failed,
         ))
     }
 
     async fn execute(
         &self,
         args: BashArgs,
-    ) -> Result<(String, Option<ForegroundResult>), ToolError> {
+    ) -> Result<(String, Option<ForegroundResult>, bool), ToolError> {
         if args.escalate || args.justification.is_some() {
             if !args.escalate {
                 return Err(ToolError::Msg(
@@ -810,6 +823,7 @@ impl ShellTool {
                     None => result,
                 },
                 None,
+                false,
             ));
         }
 
@@ -821,13 +835,14 @@ impl ShellTool {
         if args.auto_background.unwrap_or(self.auto_background) {
             // A full job table must not fail an ordinary short command: run it
             // in the foreground (without promotion at the deadline) instead.
-            if let Some(result) = self.run_auto_background(&args, limits.timeout).await? {
+            if let Some((result, failed)) = self.run_auto_background(&args, limits.timeout).await? {
                 return Ok((
                     match coaching {
                         Some(message) => format!("{message}\n\n{result}"),
                         None => result,
                     },
                     None,
+                    failed,
                 ));
             }
         }
@@ -912,13 +927,14 @@ impl ShellTool {
         }
 
         let output_len = transcript.total_bytes;
+        let failed = output.exit_status.is_some_and(|status| !status.success());
         let result = self.render_completed(
             transcript,
             CompletedCommand {
                 pty: args.pty,
                 descendants_escaped: output.descendants_escaped,
                 termination,
-                failed: output.exit_status.is_some_and(|status| !status.success()),
+                failed,
                 clean_exit: output
                     .exit_status
                     .is_some_and(|status| status.code() == Some(0)),
@@ -935,7 +951,7 @@ impl ShellTool {
             output.exit_status,
             output_len,
         );
-        Ok((result, metadata))
+        Ok((result, metadata, failed))
     }
 }
 
@@ -964,7 +980,7 @@ impl ShellTool {
         &self,
         args: &BashArgs,
         deadline: std::time::Duration,
-    ) -> Result<Option<String>, ToolError> {
+    ) -> Result<Option<(String, bool)>, ToolError> {
         let progress = CommandProgress::new();
         let net_mark = self.sandbox.network_refusal_mark();
         let id = match self
@@ -1023,8 +1039,11 @@ impl ShellTool {
                 .map_err(ToolError::Msg)?;
             let rendered = render_background_job(so_far, self.max_output_lines);
             let deadline_ms = deadline.as_millis();
-            return Ok(Some(format!(
-                "[status: promoted_to_background; job_id: {id}; the command reached its {deadline_ms} ms foreground deadline and keeps running as a background job. Use job_status with this id to poll (only new output), wait or stop it]\n{rendered}"
+            return Ok(Some((
+                format!(
+                    "[status: promoted_to_background; job_id: {id}; the command reached its {deadline_ms} ms foreground deadline and keeps running as a background job. Use job_status with this id to poll (only new output), wait or stop it]\n{rendered}"
+                ),
+                false,
             )));
         }
         let transcript = snapshot.transcript.clone();
@@ -1047,19 +1066,19 @@ impl ShellTool {
                 net_mark,
             ));
         }
+        let failed = snapshot.exit_code.is_some_and(|code| code != 0) || snapshot.signal.is_some();
         let result = self.render_completed(
             transcript,
             CompletedCommand {
                 pty: args.pty,
                 descendants_escaped: snapshot.descendants_escaped,
                 termination: termination_note(snapshot.exit_code, snapshot.signal),
-                failed: snapshot.exit_code.is_some_and(|code| code != 0)
-                    || snapshot.signal.is_some(),
+                failed,
                 clean_exit: snapshot.exit_code == Some(0),
                 net_mark,
             },
         );
-        Ok(Some(result))
+        Ok(Some((result, failed)))
     }
 }
 
@@ -4927,6 +4946,27 @@ mod tests {
             Some("Exit code: 5")
         );
         assert_eq!(termination_note(None, Some(9)), Some(describe_signal(9)));
+    }
+
+    #[cfg(all(unix, feature = "advisor"))]
+    #[tokio::test]
+    async fn advisor_shell_exit_marker_uses_real_status_in_both_foreground_paths() {
+        for auto in [false, true] {
+            for (command, failed) in [("printf 'Exit code: 7'", false), ("exit 7", true)] {
+                let result = Tool::call_structured(
+                    &test_tool(),
+                    BashArgs {
+                        command: command.to_owned(),
+                        auto_background: Some(auto),
+                        ..Default::default()
+                    },
+                    &rig::tool::ToolCallExtensions::default(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(result.extensions.get::<FailedShellExit>().is_some(), failed);
+            }
+        }
     }
 
     #[cfg(unix)]

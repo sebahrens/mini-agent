@@ -4344,6 +4344,32 @@ decisions. This follows the [advisor strategy](https://claude.com/blog/the-advis
 a cheaper "executor" model drives the task and escalates to a more capable
 model only when needed.
 
+### When the agent consults the advisor
+
+With the `advisor` feature enabled and the tool available, the executor can ask
+for help when you request it, a consequential decision is unclear, or a
+reasonable attempt leaves it stuck. It handles routine edits and obvious
+fixes itself.
+
+After **three consecutive failed tool rounds** in the same run, mini-agent
+consults the registered advisor automatically before the next model request.
+One model response can start several tools in parallel. That counts as one
+failed round only if all of them fail. A foreground shell command that exits
+unsuccessfully counts even when the shell tool itself ran correctly.
+Successful calls, skipped calls, permission refusals, cancellations and
+explicit advisor attempts break the streak. A new run starts with a fresh
+counter.
+
+Automatic and explicit consultations share `max_uses`, tool hooks, the
+configured model or interactive handoff, and normal spending limits. Automatic
+consultation runs once per failure streak, even if it cannot get advice.
+The agent announces the consultation in the UI or on headless stderr unless
+quiet mode is active. Guidance is attached as context to the next model
+request only, up to 8 KiB.
+It does not replace tool output or grant permissions. The usage ledger records
+the advisor model request. Headless `tool_calls` counts only calls made by the
+executor model. Leaving `advisor` out of a tool allowlist disables both paths.
+
 ### TOML
 
 ```toml

@@ -6,6 +6,10 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- With the advisor enabled, the agent handles routine edits itself and can ask for help with difficult decisions. Three consecutive failed tool rounds trigger one automatic consultation. Explicit and automatic calls share the same allowance.
+
 ## [1.12.6] - 2026-12-28
 
 ### Fixed
