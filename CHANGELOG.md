@@ -6,6 +6,34 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.12.6] - 2026-12-28
+
+### Fixed
+
+- Chat history stays bounded across repeated reads and appends. Recovery preserves valid entries and backs up the original bytes when an interrupted write splits a UTF-8 character.
+- Prompt wrapping, clicks, word navigation and Vim motions keep joined emoji and composed letters together. Ctrl+R searches now match leading slashes literally.
+- Character-window reads check for binary content before returning text. Converting a notebook cell to code removes incompatible attachments.
+- Completed subagent batches flush resumable histories before returning. Learned-skill retrieval can select a smaller variant when the highest-ranked match exceeds the budget.
+- Retries prefer the reset time of a confirmed exhausted rate limit. Cost reports omit malformed reset times. Startup rejects incomplete key-command output after a read error.
+- The Python and TypeScript clients skip malformed stream records and continue delivering valid messages. VS Code now shows slash commands advertised before the session opens.
+- Streaming grep counts each byte once, preserves carriage returns at EOF and reports lines above its 1 MiB matching limit as unsearched.
+- Shell output reads join the log and retained tail when they cover the requested range. Transcript search and folding account for the notice above retained rows.
+- Custom output prices are preserved for long-context requests. Oversized model cache files fall back to the embedded catalog.
+- MCP tool discovery uses the replacement connection after reconnecting. Lookups wait for active catalogue refreshes. Cancelled refreshes can retry without losing the previous listing.
+- Headless JSON totals include advisor usage at the advisor model’s own rates when the optional advisor feature is enabled.
+- Client control requests release resources after timeouts and broken pipes. Invalid UTF-8 records no longer stop Python message delivery.
+
+### Performance
+
+- Streamed assistant text and shell output avoid repeated copying of large buffers. The TypeScript client drains queued messages in linear time and VS Code batches transcript redraws.
+- History search sorts only the displayed matches. Session preflight, journaling, feed layout and ACP replay avoid redundant work on long histories.
+- Model lookups use a sorted index. MCP discovery stops encoding metadata once its budget is exhausted.
+
+### Changed
+
+- Refreshed OpenRouter model IDs and output limits.
+- Release archives and installers can now be built and tested on main, then verified and published from the same commit after tagging.
+
 ### Release and test fixes
 
 - Release-tag CI can accept exact-commit evidence made before the tag: a complete successful main push run plus a successful `release-gates` dispatch run of the native Phase 6 gates, both within 24 hours. The tag run then skips the work they cover and still runs formatting and fresh dependency advisories; without complete evidence it runs everything as before (mini-agent-j39yd).
@@ -2855,7 +2883,8 @@ as 1.9.3; all of its changes ship in 1.9.4.
 
 Thanks to sebahrens and platon2001 for the release work.
 
-[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.5...HEAD
+[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.6...HEAD
+[1.12.6]: https://github.com/sebahrens/mini-agent/compare/v1.12.5...v1.12.6
 [1.12.5]: https://github.com/sebahrens/mini-agent/compare/v1.12.4...v1.12.5
 [1.12.4]: https://github.com/sebahrens/mini-agent/compare/v1.12.3...v1.12.4
 [1.12.3]: https://github.com/sebahrens/mini-agent/compare/v1.12.2...v1.12.3
