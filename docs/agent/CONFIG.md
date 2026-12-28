@@ -4346,13 +4346,21 @@ model only when needed.
 
 ### When the agent consults the advisor
 
-With the `advisor` feature enabled and the tool available, the executor can ask
+Full builds include advisor support. Lite omits it. To enable consultations,
+use `--advisor`, `/advisor on` or `enabled = true` under `[advisor]`.
+When the tool is available, the executor can ask
 for help when you request it, a consequential decision is unclear, or a
 reasonable attempt leaves it stuck. It handles routine edits and obvious
 fixes itself.
 
-After **three consecutive failed tool rounds** in the same run, mini-agent
-consults the registered advisor automatically before the next model request.
+By default, **three consecutive failed tool rounds** in the same run trigger
+an automatic consultation before the next model request. Set
+`failure_threshold` to a positive integer to change that count. Setting it to
+`0` disables automatic escalation and leaves model-initiated consultations
+available. You can override the setting for the session with
+`/advisor failure-threshold <n>`. This threshold is separate from the limit
+on repeated identical tool calls.
+
 One model response can start several tools in parallel. That counts as one
 failed round only if all of them fail. A foreground shell command that exits
 unsuccessfully counts even when the shell tool itself ran correctly.
@@ -4377,6 +4385,7 @@ executor model. Leaving `advisor` out of a tool allowlist disables both paths.
 enabled = true
 model = "deepseek-v4-pro"
 # max_uses = 3                    # max advisor calls per request (0 = unlimited)
+failure_threshold = 3            # failed rounds before an automatic call (0 = off)
 human_handoff = false            # use the advisor model; an advisor section defaults this to true
 # advisor_kilobytes_limit = 256   # max KB of conversation context (split half head / half tail)
 ```
@@ -4388,6 +4397,7 @@ advisor:
   enabled: true
   model: deepseek-v4-pro
   max_uses: 3
+  failure_threshold: 3
   human_handoff: true
   advisor_kilobytes_limit: 256
 ```
@@ -4398,6 +4408,7 @@ advisor:
 |------|-------------|
 | `--advisor` | Enable the advisor tool |
 | `--advisor-model <name>` | Advisor model name |
+| `--advisor-failure-threshold <n>` | Consecutive failed tool rounds before automatic consultation. Default 3. Use 0 to disable automatic calls. |
 | `--advisor-max-uses <n>` | Max advisor calls per request; `0` means unlimited |
 | `--advisor-human-handoff[=<bool>]` | Override the configured mode. Bare flag or `=true` enables human handoff; `=false` uses the advisor model |
 | `--advisor-kilobytes-limit <n>` | Max KB of conversation context sent to advisor (default: 256) |

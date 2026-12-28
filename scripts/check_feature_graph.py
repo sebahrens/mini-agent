@@ -569,7 +569,7 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
     dependencies = manifest.get("dependencies", {})
 
     default_features = set(features.get("default", []))
-    for feature in ("js", "sandbox", "memory", "bedrock", "vertex"):
+    for feature in ("js", "sandbox", "memory", "bedrock", "vertex", "advisor"):
         if feature not in default_features:
             errors.append(f"default features must include {feature!r}")
 

@@ -2587,6 +2587,7 @@ impl Startup {
                 advisor_model,
                 human_handoff,
                 max_uses,
+                failure_threshold: self.cli.resolve_advisor_failure_threshold(&self.cfg),
                 handoff_tx: None,
                 enabled,
                 kilobytes_limit,

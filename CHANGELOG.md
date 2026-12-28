@@ -6,9 +6,16 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-28
+
+### Added
+
+- Full builds include advisor support. Consultations remain off until enabled. Lite builds omit the feature.
+- Configure automatic escalation with `[advisor].failure_threshold`, `--advisor-failure-threshold` or `/advisor failure-threshold`. Set the threshold to zero to keep only model-initiated consultations.
+
 ### Changed
 
-- With the advisor enabled, the agent handles routine edits itself and can ask for help with difficult decisions. Three consecutive failed tool rounds trigger one automatic consultation. Explicit and automatic calls share the same allowance.
+- With the advisor enabled, the agent handles routine edits itself and can ask for help with difficult decisions. By default, three consecutive failed tool rounds trigger one automatic consultation per streak. Explicit and automatic calls share the same allowance.
 
 ## [1.12.6] - 2026-12-28
 
@@ -2887,7 +2894,8 @@ as 1.9.3; all of its changes ship in 1.9.4.
 
 Thanks to sebahrens and platon2001 for the release work.
 
-[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.12.6...HEAD
+[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/sebahrens/mini-agent/compare/v1.12.6...v1.13.0
 [1.12.6]: https://github.com/sebahrens/mini-agent/compare/v1.12.5...v1.12.6
 [1.12.5]: https://github.com/sebahrens/mini-agent/compare/v1.12.4...v1.12.5
 [1.12.4]: https://github.com/sebahrens/mini-agent/compare/v1.12.3...v1.12.4

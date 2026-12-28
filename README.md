@@ -690,14 +690,14 @@ too old for, is reported there and otherwise ignored.
 ## Feature flags
 
 The default build enables `loop`, `goal`, `git-worktree`, `mcp`, `acp`, `subagents`, `archmd`,
-`status-signals`, `multithread`, `export`, `js`, `sandbox`, `memory`, `agent-skills`, `lsp`, `hooks`, `multimodal`, `bedrock`, and `vertex`. Learned-skill storage is
+`status-signals`, `multithread`, `export`, `js`, `sandbox`, `memory`, `agent-skills`, `lsp`, `hooks`, `multimodal`, `bedrock`, `vertex`, and `advisor`. Learned-skill storage is
 opt-in because it adds SQLite and retrieval dependencies.
 
 Pre-built release archives include JavaScript execution but not learned-skill storage. To install a
 build that can propose, verify, retrieve, and curate skills, build from source with:
 
 ```bash
-cargo install --locked --git https://github.com/sebahrens/mini-agent --tag v1.12.6 --features skills
+cargo install --locked --git https://github.com/sebahrens/mini-agent --tag v1.13.0 --features skills
 ```
 
 | Feature | Adds |
@@ -717,15 +717,14 @@ cargo install --locked --git https://github.com/sebahrens/mini-agent --tag v1.12
 | `lsp` | Default-on automatic discovery of installed language servers; explicit `[lsp] enabled = false` disables it |
 | `hooks` | Included by default; no commands run without hook configuration |
 | `multimodal` | Default image/audio/document message support, subject to provider capabilities |
-| `advisor` | Optional second-model advice |
+| `advisor` | Included in Full. Enable [advisor consultations](docs/agent/CONFIG.md#advisor) with `--advisor` or `/advisor on`. |
 | `pdf` | Explicit PDF document-attachment feature sent as raw provider messages; implies `multimodal` |
 
 Full release archives use these defaults. Lite archives retain their explicit `--no-default-features` recipe. Automatic LSP discovery checks installed executables and starts each server only when an authorized file operation needs it; nothing is installed or downloaded. `/toggle` lists captured runtime availability.
 
 For the full feature graph, see [Cargo.toml](Cargo.toml).
 
-To compile and install the checked-out source with the default features plus `hooks`, `lsp`,
-`skills`, `multimodal`, `pdf`, and `advisor`, with release optimizations, run:
+To compile and install the checked-out source with the default features plus `skills` and `pdf`, with release optimizations, run:
 
 ```bash
 make install

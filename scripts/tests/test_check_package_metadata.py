@@ -1556,7 +1556,7 @@ class RepositoryCoordinateValidationTests(unittest.TestCase):
         repository = SCRIPT.parents[1]
         read_text = Path.read_text
 
-        for feature in ["agent-skills", "lsp", "hooks", "multimodal"]:
+        for feature in ["agent-skills", "lsp", "hooks", "multimodal", "advisor"]:
             with self.subTest(feature=feature):
                 def missing_default_feature(path: Path, *args, **kwargs) -> str:
                     text = read_text(path, *args, **kwargs)

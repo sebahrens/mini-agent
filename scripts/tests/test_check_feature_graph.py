@@ -80,6 +80,14 @@ class FeatureGraphTests(unittest.TestCase):
         self.assertIn("google-cloud-auth", feature_graph.resolve_feature(self.manifest["features"], "vertex").packages)
         self.assertIn("google-cloud-auth", feature_graph.ACTIVATION_PACKAGES)
 
+    def test_full_build_requires_advisor(self) -> None:
+        manifest = copy.deepcopy(self.manifest)
+        manifest["features"]["default"].remove("advisor")
+        self.assertIn(
+            "default features must include 'advisor'",
+            feature_graph.validate_manifest(manifest),
+        )
+
     def test_dropping_bedrock_from_default_features_is_rejected(self) -> None:
         manifest = copy.deepcopy(self.manifest)
         manifest["features"]["default"].remove("bedrock")

@@ -804,8 +804,9 @@ and image/audio/document message attachments, ships in the default/full build. H
 nothing without configuration. LSP automatically selects installed language servers
 and starts them lazily; `[lsp] enabled = false` disables it. `/toggle` lists captured
 runtime availability. No server is installed or downloaded. Lite archives keep their
-smaller explicit feature recipe. The second-model advisor remains optional
-(`--features advisor`); `--features pdf` remains an explicit attachment feature, which
+smaller explicit feature recipe. Full builds include [advisor support](CONFIG.md#advisor).
+Use `--advisor` or `/advisor on` to enable consultations.
+`--features pdf` remains an explicit attachment feature, which
 also enables multimodal support. PDF attachments
 are sent as raw document messages to a provider that supports them. Independently
 of that feature, the `read` tool extracts a PDF's text layer locally with page

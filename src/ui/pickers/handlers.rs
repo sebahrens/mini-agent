@@ -341,6 +341,7 @@ pub(crate) fn argument_picker_spec(
                 "handoff off",
                 "model",
                 "max-uses",
+                "failure-threshold",
                 "context-limit",
             ],
             "/advisor ",

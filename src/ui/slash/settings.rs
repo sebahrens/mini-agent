@@ -197,6 +197,13 @@ async fn handle_advisor(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resul
         write_result(ctx.renderer, "");
         write_result(
             ctx.renderer,
+            format!(
+                "  failure threshold: {} (0 disables automatic calls)",
+                current.failure_threshold
+            ),
+        );
+        write_result(
+            ctx.renderer,
             format!("  context limit: {} KB", current.kilobytes_limit),
         );
         write_result(ctx.renderer, "");
@@ -204,6 +211,7 @@ async fn handle_advisor(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resul
         write_result(ctx.renderer, "  /advisor handoff [on|off]");
         write_result(ctx.renderer, "  /advisor model <name>");
         write_result(ctx.renderer, "  /advisor max-uses <n>");
+        write_result(ctx.renderer, "  /advisor failure-threshold <n>");
         write_result(ctx.renderer, "  /advisor context-limit <kilobytes>");
         return Ok(());
     }
@@ -290,6 +298,21 @@ async fn handle_advisor(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resul
                 );
             }
         }
+        "failure-threshold" => {
+            if let [_, _, value] = parts
+                && let Ok(n) = value.parse::<u32>()
+            {
+                let mut cfg = current;
+                cfg.failure_threshold = n;
+                advisor::init_config(cfg);
+                write_ok(ctx.renderer, format!("advisor failure threshold: {n}"));
+            } else {
+                write_usage(
+                    ctx.renderer,
+                    "usage: /advisor failure-threshold <number|0=off>",
+                );
+            }
+        }
         "context-limit" => {
             if let Some(n) = parts.get(2).and_then(|s| s.parse::<u32>().ok()) {
                 let mut cfg = current;
@@ -312,7 +335,7 @@ async fn handle_advisor(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resul
             write_error(
                 ctx.renderer,
                 format!(
-                    "unknown: '{}' (on|off|handoff|model|max-uses|context-limit)",
+                    "unknown: '{}' (on|off|handoff|model|max-uses|failure-threshold|context-limit)",
                     parts[1]
                 ),
             );

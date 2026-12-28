@@ -371,11 +371,14 @@ See [MCP prompts, resources and forms](MCP_INTERACTION.md) for cached picker ope
 
 See [MCP configuration and live operations](MCP_CONFIGURATION.md) for source precedence, reviewed project trust, literal quoting and explicit loopback policy.
 
-## Advisor (feature-gated)
+## Advisor
+
+Full builds include [advisor support](CONFIG.md#advisor). Consultations are off by default.
+The following commands change the current session.
 
 | Command | Description |
 | ------- | ----------- |
-| `/advisor` | Show current advisor status (enabled, mode, model, max uses). |
+| `/advisor` | Show current advisor status (enabled, mode, model, max uses, failure threshold and context limit). |
 | `/advisor on` | Enable the advisor tool. |
 | `/advisor off` | Disable the advisor tool. |
 | `/advisor handoff` | Toggle human handoff mode on. |
@@ -383,6 +386,7 @@ See [MCP configuration and live operations](MCP_CONFIGURATION.md) for source pre
 | `/advisor handoff off` | Disable human handoff mode (use advisor model). |
 | `/advisor model <name>` | Change the advisor model. |
 | `/advisor max-uses <n>` | Set max advisor calls per request (0 = unlimited). |
+| `/advisor failure-threshold <n>` | Set consecutive failed rounds before automatic consultation. Default 3. Use 0 to disable automatic calls. |
 | `/advisor context-limit <n>` | Set max kilobytes of conversation context sent to advisor. |
 
 ## Subagents (feature-gated)

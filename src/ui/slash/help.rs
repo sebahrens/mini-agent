@@ -388,6 +388,10 @@ pub(crate) fn help_lines(
         );
         emit(
             false,
+            "  /advisor failure-threshold <n>  failed rounds before automatic consultation (0 disables)",
+        );
+        emit(
+            false,
             "  /advisor context-limit <n>  set max KB sent to advisor",
         );
     }

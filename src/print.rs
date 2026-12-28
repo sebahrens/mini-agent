@@ -4210,6 +4210,10 @@ pub(crate) fn print_config(cli: &cli::Cli, cfg: &config::Config) -> io::Result<(
                 ("model", advisor_model),
                 ("human-handoff", human_handoff.to_string()),
                 ("max-uses", max_uses),
+                (
+                    "failure-threshold",
+                    cli.resolve_advisor_failure_threshold(cfg).to_string(),
+                ),
                 advisor_context_limit_entry(cli.resolve_advisor_kilobytes_limit(cfg)),
             ],
         );
@@ -4310,6 +4314,7 @@ fn config_source_entries(cli: &cli::Cli, cfg: &config::Config) -> Vec<(&'static 
     if cli.advisor
         || cli.advisor_model.is_some()
         || cli.advisor_max_uses.is_some()
+        || cli.advisor_failure_threshold.is_some()
         || cli.advisor_human_handoff.is_some()
         || cli.advisor_kilobytes_limit.is_some()
     {

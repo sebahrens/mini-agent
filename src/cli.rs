@@ -1416,6 +1416,13 @@ pub struct Cli {
 
     #[cfg(feature = "advisor")]
     #[arg(
+        long = "advisor-failure-threshold",
+        help = "Consecutive failed tool rounds before automatic consultation (default 3, 0 disables automatic calls)"
+    )]
+    pub advisor_failure_threshold: Option<u32>,
+
+    #[cfg(feature = "advisor")]
+    #[arg(
         long = "advisor-human-handoff",
         help = "Route advisor calls to the user instead of a model",
         default_missing_value = "true",
@@ -2299,6 +2306,13 @@ impl Cli {
         self.advisor_max_uses
             .or_else(|| cfg.advisor.as_ref().and_then(|a| a.max_uses))
             .filter(|&limit| limit != 0)
+    }
+
+    #[cfg(feature = "advisor")]
+    pub fn resolve_advisor_failure_threshold(&self, cfg: &config::Config) -> u32 {
+        self.advisor_failure_threshold
+            .or_else(|| cfg.advisor.as_ref().map(|a| a.failure_threshold))
+            .unwrap_or(config::DEFAULT_ADVISOR_FAILURE_THRESHOLD)
     }
 
     #[cfg(feature = "advisor")]
@@ -3322,6 +3336,42 @@ output_token_cost = 0.0
                     "{source:?}, {args:?}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "advisor")]
+    #[test]
+    fn advisor_failure_threshold_cli_config_precedence_and_validation() {
+        for (source, expected) in [
+            ("", 3),
+            ("[advisor]", 3),
+            ("[advisor]\nfailure_threshold = 0", 0),
+            ("[advisor]\nfailure_threshold = 500", 500),
+        ] {
+            let cfg: config::Config = toml::from_str(source).unwrap();
+            let cli = Cli::try_parse_from(["mini-agent"]).unwrap();
+            assert_eq!(cli.resolve_advisor_failure_threshold(&cfg), expected);
+            for value in ["0", "1", "3", "15"] {
+                let cli = Cli::try_parse_from(["mini-agent", "--advisor-failure-threshold", value])
+                    .unwrap();
+                assert_eq!(
+                    cli.resolve_advisor_failure_threshold(&cfg),
+                    value.parse::<u32>().unwrap()
+                );
+                assert!(!cli.resolve_advisor_enabled(&cfg));
+            }
+        }
+        for invalid in ["-1", "4294967296", "1.5"] {
+            assert!(
+                Cli::try_parse_from(["mini-agent", "--advisor-failure-threshold", invalid])
+                    .is_err()
+            );
+            assert!(
+                toml::from_str::<config::Config>(&format!(
+                    "[advisor]\nfailure_threshold = {invalid}"
+                ))
+                .is_err()
+            );
         }
     }
 

@@ -1108,8 +1108,13 @@ pub struct AdvisorConfig {
     pub model: Option<CompactString>,
     pub max_uses: Option<usize>,
     pub human_handoff: bool,
+    /// Consecutive failed tool rounds before automatic consultation. Zero disables it.
+    pub failure_threshold: u32,
     pub advisor_kilobytes_limit: u32,
 }
+
+#[cfg(feature = "advisor")]
+pub(crate) const DEFAULT_ADVISOR_FAILURE_THRESHOLD: u32 = 3;
 
 #[cfg(feature = "advisor")]
 impl Default for AdvisorConfig {
@@ -1119,6 +1124,7 @@ impl Default for AdvisorConfig {
             model: Some(CompactString::new("deepseek-v4-pro")),
             max_uses: Some(3),
             human_handoff: true,
+            failure_threshold: DEFAULT_ADVISOR_FAILURE_THRESHOLD,
             advisor_kilobytes_limit: 256,
         }
     }

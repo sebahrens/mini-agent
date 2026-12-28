@@ -611,6 +611,7 @@ fn nested_shape(canonical: &str) -> Option<NestedShape> {
             "model",
             "max_uses",
             "human_handoff",
+            "failure_threshold",
             "advisor_kilobytes_limit",
         ])),
         #[cfg(feature = "goal")]
@@ -878,7 +879,7 @@ mod tests {
             "[retry]\nmax_attemps = 2\nmax_attempts = 3\n\
              [quick_models.fast]\nprovider = 'p'\nmodel = 'm'\ncontxt_window = 5\n\
              [custom_providers.gw]\napi_key_evn = 'SECRET'\n\
-             [advisor]\nmodle = 'x'\n",
+             [advisor]\nmodle = 'x'\nfailure_threshold = 2\n",
         )
         .unwrap();
         let warnings = unknown_nested_key_warnings("global config c.toml", &root);
