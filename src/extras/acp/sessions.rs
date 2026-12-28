@@ -1,5 +1,5 @@
 //! Read-only ACP session metadata discovery. Stored workspace labels are never opened.
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use agent_client_protocol::Responder;
 use agent_client_protocol::schema::v1::*;
@@ -376,8 +376,16 @@ fn replay_updates(
 ) -> Result<Vec<SessionNotification>, agent_client_protocol::Error> {
     use crate::session::MessageRole;
     let mut notifications = Vec::new();
-    let mut open_calls: Vec<String> = Vec::new();
-    for message in &session.messages {
+    let mut last_results = HashMap::new();
+    for (index, message) in session.messages.iter().enumerate() {
+        if message.role == MessageRole::ToolResult
+            && let Some(call_id) = message.tool_call_id.as_deref()
+        {
+            last_results.insert(call_id, index);
+        }
+    }
+    let mut open_calls = Vec::new();
+    for (index, message) in session.messages.iter().enumerate() {
         if message.role == MessageRole::User {
             let blocks = match &message.user {
                 Some(user) => user
@@ -411,7 +419,6 @@ fn replay_updates(
             ));
         } else if message.role == MessageRole::ToolResult {
             if let Some(call_id) = &message.tool_call_id {
-                open_calls.retain(|open| open != call_id.as_str());
                 let failed = matches!(
                     &message.tool,
                     Some(crate::session::PersistedToolMessage::Result { is_error: true, .. })
@@ -453,7 +460,12 @@ fn replay_updates(
         {
             // The same announcement the live relay builds: title, kind and
             // absolute locations.
-            open_calls.push(call_id.to_string());
+            if last_results
+                .get(call_id.as_str())
+                .is_none_or(|result_index| *result_index < index)
+            {
+                open_calls.push(call_id);
+            }
             notifications.push(SessionNotification::new(
                 id.clone(),
                 SessionUpdate::ToolCall(super::announce_tool_call(
@@ -475,7 +487,7 @@ fn replay_updates(
             ))]);
         notifications.push(SessionNotification::new(
             id.clone(),
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id, fields)),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id.to_string(), fields)),
         ));
     }
     Ok(notifications)
@@ -558,6 +570,34 @@ mod canonical_tests {
         };
         assert_eq!(closed.tool_call_id.0.as_ref(), "lost");
         assert_eq!(closed.fields.status, Some(ToolCallStatus::Failed));
+    }
+
+    #[test]
+    fn replay_closes_unfinished_calls_in_order_even_when_ids_are_reused() {
+        let mut session = crate::session::Session::new("logical", "model", 128_000, "");
+        let args = serde_json::json!({"command": "echo hello"});
+        session.add_tool_call_with_id("reused", "shell", &args);
+        session.add_tool_call_with_id("resolved", "shell", &args);
+        session.add_tool_result_with_id("resolved", "shell", "hello");
+        session.add_tool_result_with_id("reused", "shell", "hello");
+        session.add_tool_call_with_id("first", "shell", &args);
+        session.add_tool_call_with_id("reused", "shell", &args);
+        session.add_tool_call_with_id("last", "shell", &args);
+
+        let id = SessionId::new(session.id.to_string());
+        let updates = replay_updates(&id, &session, std::path::Path::new("/work")).unwrap();
+        let closed: Vec<&str> = updates
+            .iter()
+            .filter_map(|notification| match &notification.update {
+                SessionUpdate::ToolCallUpdate(update)
+                    if update.fields.status == Some(ToolCallStatus::Failed) =>
+                {
+                    Some(update.tool_call_id.0.as_ref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, ["first", "reused", "last"]);
     }
 
     #[test]

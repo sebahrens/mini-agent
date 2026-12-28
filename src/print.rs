@@ -324,15 +324,19 @@ fn end_response() {
 /// Split buffered assistant text into records no larger than `limit` bytes.
 fn take_full_text_chunks(flow: &mut ResponseFlow, limit: usize) -> Vec<String> {
     let limit = limit.max(4);
-    let mut chunks = Vec::new();
-    while flow.pending.len() >= limit {
-        let mut end = limit;
-        while !flow.pending.is_char_boundary(end) {
-            end -= 1;
-        }
-        let rest = flow.pending.split_off(end);
-        chunks.push(std::mem::replace(&mut flow.pending, rest));
+    if flow.pending.len() < limit {
+        return Vec::new();
     }
+    // Walk borrowed slices. Splitting off each suffix would copy it and
+    // leave each short record holding the capacity of the entire suffix.
+    let mut rest = flow.pending.as_str();
+    let mut chunks = Vec::with_capacity(rest.len() / limit);
+    while rest.len() >= limit {
+        let end = rest.floor_char_boundary(limit);
+        chunks.push(rest[..end].to_owned());
+        rest = &rest[end..];
+    }
+    flow.pending = rest.to_owned();
     chunks
 }
 
@@ -6343,6 +6347,15 @@ mod headless_output_policy_tests {
         };
         assert!(take_full_text_chunks(&mut short, 64).is_empty());
         assert_eq!(short.pending, "short");
+
+        let large = "abc🦀".repeat(4096);
+        short.pending.clone_from(&large);
+        let chunks = take_full_text_chunks(&mut short, 64);
+        assert_eq!(chunks.concat() + &short.pending, large);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 64));
+        let retained =
+            chunks.iter().map(String::capacity).sum::<usize>() + short.pending.capacity();
+        assert!(retained <= 2 * large.len(), "retained {retained} bytes");
     }
 
     /// mini-agent-s940q: a Claude-schema message carries the usage the provider

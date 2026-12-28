@@ -179,7 +179,7 @@ pub(crate) struct SpooledCapture {
     policy: SpoolPolicy,
     head: Vec<(OutputChannel, Vec<u8>)>,
     head_bytes: usize,
-    tail: VecDeque<(OutputChannel, Vec<u8>)>,
+    tail: VecDeque<(OutputChannel, VecDeque<u8>)>,
     tail_bytes: usize,
     omitted: u64,
     total: u64,
@@ -220,12 +220,7 @@ impl SpooledCapture {
         if let LogPolicy::OnOverflow(path) = self.policy.log.clone() {
             if matches!(self.log, LogState::NotStarted) {
                 self.open_log(&path);
-                let retained: Vec<u8> = self
-                    .head
-                    .iter()
-                    .chain(self.tail.iter())
-                    .flat_map(|(_, chunk)| chunk.iter().copied())
-                    .collect();
+                let retained = self.retained_range(0, self.retained_bytes());
                 self.write_log(&retained);
             }
             self.policy.log = LogPolicy::Always(path);
@@ -293,12 +288,7 @@ impl SpooledCapture {
             {
                 let path = path.clone();
                 self.open_log(&path);
-                let retained: Vec<u8> = self
-                    .head
-                    .iter()
-                    .chain(self.tail.iter())
-                    .flat_map(|(_, chunk)| chunk.iter().copied())
-                    .collect();
+                let retained = self.retained_range(0, self.retained_bytes());
                 self.write_log(&retained);
             }
             self.write_log(bytes);
@@ -323,8 +313,8 @@ impl SpooledCapture {
             return;
         }
         match self.tail.back_mut() {
-            Some((last, chunk)) if *last == channel => chunk.extend_from_slice(rest),
-            _ => self.tail.push_back((channel, rest.to_vec())),
+            Some((last, chunk)) if *last == channel => chunk.extend(rest),
+            _ => self.tail.push_back((channel, rest.to_vec().into())),
         }
         self.tail_bytes += rest.len();
         while self.tail_bytes > self.policy.tail_bytes {
@@ -358,11 +348,9 @@ impl SpooledCapture {
         if self.omitted > 0 {
             parts.push(TranscriptPart::Omitted(self.omitted));
         }
-        parts.extend(
-            self.tail
-                .iter()
-                .map(|(channel, chunk)| TranscriptPart::Output(*channel, chunk.clone())),
-        );
+        parts.extend(self.tail.iter().map(|(channel, chunk)| {
+            TranscriptPart::Output(*channel, chunk.iter().copied().collect())
+        }));
         let (log, log_error) = match (&self.log, self.log_path()) {
             (LogState::Open(_), Some(path)) => (
                 Some(OutputLog {
@@ -409,36 +397,60 @@ impl SpooledCapture {
         }
     }
 
+    /// Copy only the requested slice of the retained bytes (head then tail,
+    /// with any omitted gap already subtracted from the offset).
+    fn retained_range(&self, mut skip: usize, len: usize) -> Vec<u8> {
+        let head = self.head.iter().map(|(_, bytes)| bytes.as_slice());
+        let tail = self.tail.iter().flat_map(|(_, bytes)| {
+            let (first, second) = bytes.as_slices();
+            [first, second]
+        });
+        let mut result = Vec::with_capacity(len);
+        for bytes in head.chain(tail) {
+            if skip >= bytes.len() {
+                skip -= bytes.len();
+                continue;
+            }
+            let count = (len - result.len()).min(bytes.len() - skip);
+            result.extend_from_slice(&bytes[skip..skip + count]);
+            if result.len() == len {
+                break;
+            }
+            skip = 0;
+        }
+        result
+    }
+
     /// The exact bytes `[from, to)` of the complete stream, from memory or
     /// the log, or `None` when any of them is no longer available.
     fn exact(&self, from: u64, to: u64) -> Option<Vec<u8>> {
         if from >= to {
             return Some(Vec::new());
         }
-        let flatten = |chunks: &mut dyn Iterator<Item = &(OutputChannel, Vec<u8>)>| -> Vec<u8> {
-            chunks
-                .flat_map(|(_, chunk)| chunk.iter().copied())
-                .collect()
-        };
-        if to <= self.head_bytes as u64 {
-            let head = flatten(&mut self.head.iter());
-            return Some(head[from as usize..to as usize].to_vec());
+        if to > self.total {
+            return None;
         }
+        let len = usize::try_from(to - from).ok()?;
         let tail_start = self.retained_tail_start();
-        if self.omitted == 0 && from < tail_start {
-            let all = flatten(&mut self.head.iter().chain(self.tail.iter()));
-            return Some(all[from as usize..to as usize].to_vec());
+        if self.omitted == 0 || to <= self.head_bytes as u64 {
+            return Some(self.retained_range(from as usize, len));
         }
         if from >= tail_start {
-            let tail = flatten(&mut self.tail.iter());
-            return Some(tail[(from - tail_start) as usize..(to - tail_start) as usize].to_vec());
+            return Some(self.retained_range((from - self.omitted) as usize, len));
         }
-        if to <= self.log_readable_up_to() {
-            let path = self.log_path()?;
-            let bytes = read_log_range(path, from, (to - from) as usize).ok()?;
-            return (bytes.len() as u64 == to - from).then_some(bytes);
+        // A full log can stop in or just before the retained tail.
+        let log_end = to.min(tail_start);
+        if log_end > self.log_readable_up_to() {
+            return None;
         }
-        None
+        let mut bytes = read_log_range(self.log_path()?, from, (log_end - from) as usize).ok()?;
+        if bytes.len() as u64 != log_end - from {
+            return None;
+        }
+        if to > log_end {
+            bytes.extend(self.retained_range(self.head_bytes, (to - log_end) as usize));
+        }
+        Some(bytes)
     }
 
     /// A window of the complete stream starting at `start`: the whole rest
@@ -469,6 +481,12 @@ impl SpooledCapture {
         let head_end = start + head_len;
         let head = self
             .exact(start, head_end)
+            .or_else(|| {
+                let log_end = self.log_readable_up_to();
+                (start < log_end && log_end < head_end)
+                    .then(|| self.exact(start, log_end))
+                    .flatten()
+            })
             .or_else(|| {
                 let prefix_end = head_end.min(self.head_bytes as u64);
                 (start < prefix_end)
@@ -655,6 +673,31 @@ mod tests {
         );
         assert_eq!(capture.exact(3, 5), None);
         assert_eq!(capture.read_window(6, 100).head, b"gh".to_vec());
+    }
+
+    #[test]
+    fn spooled_capture_reads_wrapped_tail_and_adjacent_log_without_loss() {
+        let dir = crate::tests::support::temp::TempDir::new("spool-joined");
+        let mut capture = SpooledCapture::new(SpoolPolicy {
+            log_limit: 25,
+            ..policy(2, 7, None, LogPolicy::Always(dir.path().join("job.log")))
+        });
+        let data = b"abcdefghijklmnopqrstuvwxyz012345";
+        for byte in data {
+            capture.push(OutputChannel::Stdout, &[*byte]).unwrap();
+        }
+        for start in 0..data.len() {
+            let window = capture.read_window(start as u64, data.len());
+            assert_eq!(window.head, &data[start..]);
+            assert_eq!(window.skipped, 0);
+        }
+        capture.push(OutputChannel::Stderr, b"!").unwrap();
+        assert_eq!(capture.exact(25, 33), None);
+        let partial = capture.read_window(22, 32);
+        assert_eq!(partial.head, b"wxy");
+        assert_eq!(partial.skipped, 1);
+        assert_eq!(partial.tail, b"012345!");
+        assert_eq!(capture.exact(28, 33).unwrap(), b"2345!");
     }
 
     #[test]
