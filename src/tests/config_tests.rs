@@ -659,6 +659,27 @@ advisor_kilobytes_limit = 128
 }
 
 #[test]
+fn advisor_failure_threshold_round_trip_preserves_explicit_values_and_absence() {
+    use crate::config::load::{parse_config_content, serialize_config_content};
+    let path = std::path::Path::new("config.toml");
+    for threshold in [None, Some(0), Some(3), Some(500)] {
+        let mut source = String::from("[advisor]\nenabled = true\n");
+        if let Some(value) = threshold {
+            source.push_str(&format!("failure_threshold = {value}\n"));
+        }
+        let config = parse_config_content(path, &source).unwrap();
+        let saved = serialize_config_content(path, &config).unwrap();
+        let table: toml::Value = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            table["advisor"]
+                .get("failure_threshold")
+                .map(|v| v.as_integer().unwrap()),
+            threshold
+        );
+    }
+}
+
+#[test]
 fn malformed_owned_config_field_still_fails_closed() {
     use std::path::Path;
 

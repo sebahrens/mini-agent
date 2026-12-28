@@ -1109,7 +1109,8 @@ pub struct AdvisorConfig {
     pub max_uses: Option<usize>,
     pub human_handoff: bool,
     /// Consecutive failed tool rounds before automatic consultation. Zero disables it.
-    pub failure_threshold: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
     pub advisor_kilobytes_limit: u32,
 }
 
@@ -1124,7 +1125,7 @@ impl Default for AdvisorConfig {
             model: Some(CompactString::new("deepseek-v4-pro")),
             max_uses: Some(3),
             human_handoff: true,
-            failure_threshold: DEFAULT_ADVISOR_FAILURE_THRESHOLD,
+            failure_threshold: None,
             advisor_kilobytes_limit: 256,
         }
     }

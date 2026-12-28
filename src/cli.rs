@@ -2311,7 +2311,7 @@ impl Cli {
     #[cfg(feature = "advisor")]
     pub fn resolve_advisor_failure_threshold(&self, cfg: &config::Config) -> u32 {
         self.advisor_failure_threshold
-            .or_else(|| cfg.advisor.as_ref().map(|a| a.failure_threshold))
+            .or_else(|| cfg.advisor.as_ref().and_then(|a| a.failure_threshold))
             .unwrap_or(config::DEFAULT_ADVISOR_FAILURE_THRESHOLD)
     }
 
