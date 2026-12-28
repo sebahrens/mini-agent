@@ -214,6 +214,16 @@ pub(crate) struct AuxiliaryCache {
     gate: tokio::sync::Mutex<()>,
 }
 
+struct RefreshPending<'a>(Option<&'a std::sync::atomic::AtomicBool>);
+
+impl Drop for RefreshPending<'_> {
+    fn drop(&mut self) {
+        if let Some(stale) = self.0 {
+            stale.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 impl AuxiliaryCache {
     /// A cache whose staleness flag is shared with the connection's client
     /// handler, which sets it when a list-changed notification arrives.
@@ -235,9 +245,17 @@ impl AuxiliaryCache {
         self.get().is_some()
     }
 
-    /// Whether the server announced a changed prompt or resource list since
-    /// the catalogue was last discovered.
+    /// Whether the catalogue has an outstanding or in-flight refresh.
     pub(crate) fn is_stale(&self) -> bool {
+        self.refresh_requested() || self.gate.try_lock().is_err()
+    }
+
+    /// A detached discovery need not queue behind an existing one.
+    pub(crate) fn needs_background_discovery(&self) -> bool {
+        self.gate.try_lock().is_ok() && (!self.initialized() || self.refresh_requested())
+    }
+
+    fn refresh_requested(&self) -> bool {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
             || self
                 .adopted
@@ -258,6 +276,21 @@ impl AuxiliaryCache {
     /// relist keeps the previous entries of the failed kind (marked
     /// incomplete) instead of emptying the catalogue.
     pub(crate) async fn ensure(&self, client: &RpcClient, timeout: Duration) {
+        self.ensure_with(|| async {
+            let capabilities = client
+                .live_peer()
+                .peer_info()
+                .map(|info| info.capabilities.clone());
+            discover_captured(client, capabilities, timeout).await
+        })
+        .await;
+    }
+
+    async fn ensure_with<F, Fut>(&self, discover: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Catalogue>,
+    {
         if self.initialized() && !self.is_stale() {
             return;
         }
@@ -272,11 +305,8 @@ impl AuxiliaryCache {
         if self.initialized() && !refreshing {
             return;
         }
-        let capabilities = client
-            .live_peer()
-            .peer_info()
-            .map(|info| info.capabilities.clone());
-        let mut fresh = discover_captured(client, capabilities, timeout).await;
+        let mut pending = RefreshPending(Some(&self.stale));
+        let mut fresh = discover().await;
         if let Some(previous) = self.get() {
             if fresh.prompts_incomplete && fresh.prompts.is_empty() {
                 fresh.prompts = previous.prompts.clone();
@@ -289,6 +319,7 @@ impl AuxiliaryCache {
             }
         }
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(fresh));
+        pending.0 = None;
     }
 }
 
@@ -527,6 +558,52 @@ struct ListedTemplates {
     truncated: bool,
 }
 
+struct MetadataBudget {
+    remaining_items: usize,
+    remaining_bytes: usize,
+}
+
+impl Default for MetadataBudget {
+    fn default() -> Self {
+        Self {
+            remaining_items: MAX_ITEMS,
+            remaining_bytes: MAX_METADATA_BYTES,
+        }
+    }
+}
+
+impl MetadataBudget {
+    fn admit(&mut self, entry: &impl serde::Serialize) -> bool {
+        if self.remaining_items == 0 {
+            return false;
+        }
+        let mut remaining = RemainingMetadataBytes(self.remaining_bytes);
+        if serde_json::to_writer(&mut remaining, entry).is_err() {
+            self.remaining_items = 0;
+            return false;
+        }
+        self.remaining_items -= 1;
+        self.remaining_bytes = remaining.0;
+        true
+    }
+}
+
+struct RemainingMetadataBytes(usize);
+
+impl std::io::Write for RemainingMetadataBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Enumerate `resources/templates/list` under the same bounds as the other
 /// catalogues: malformed or duplicate entries are counted, entries beyond the
 /// item or metadata bound are counted, and an early stop is flagged.
@@ -543,8 +620,7 @@ async fn list_templates(
         omitted: Omitted::default(),
         truncated: false,
     };
-    let mut bytes = 0_usize;
-    let mut full = false;
+    let mut budget = MetadataBudget::default();
     for _ in 0..MAX_PAGES {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -570,16 +646,10 @@ async fn list_templates(
                 listed.omitted.invalid += 1;
                 continue;
             }
-            let size = serde_json::to_vec(&entry).map_or(usize::MAX, |v| v.len());
-            if full
-                || listed.templates.len() >= MAX_ITEMS
-                || bytes.saturating_add(size) > MAX_METADATA_BYTES
-            {
-                full = true;
+            if !budget.admit(&entry) {
                 listed.omitted.over_bound += 1;
                 continue;
             }
-            bytes += size;
             listed.templates.push(entry);
         }
         match page.next_cursor {
@@ -638,8 +708,7 @@ async fn list(
         omitted: Omitted::default(),
         truncated: false,
     };
-    let mut bytes = 0_usize;
-    let mut full = false;
+    let mut budget = MetadataBudget::default();
     for _ in 0..MAX_PAGES {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -659,16 +728,10 @@ async fn list(
                         listed.omitted.invalid += 1;
                         continue;
                     }
-                    let size = serde_json::to_vec(&entry).map_or(usize::MAX, |v| v.len());
-                    if full
-                        || listed.prompts.len() >= MAX_ITEMS
-                        || bytes.saturating_add(size) > MAX_METADATA_BYTES
-                    {
-                        full = true;
+                    if !budget.admit(&entry) {
                         listed.omitted.over_bound += 1;
                         continue;
                     }
-                    bytes += size;
                     listed.prompts.push(entry);
                 }
                 page.next_cursor
@@ -682,16 +745,10 @@ async fn list(
                         listed.omitted.invalid += 1;
                         continue;
                     }
-                    let size = serde_json::to_vec(&entry).map_or(usize::MAX, |v| v.len());
-                    if full
-                        || listed.resources.len() >= MAX_ITEMS
-                        || bytes.saturating_add(size) > MAX_METADATA_BYTES
-                    {
-                        full = true;
+                    if !budget.admit(&entry) {
                         listed.omitted.over_bound += 1;
                         continue;
                     }
-                    bytes += size;
                     listed.resources.push(entry);
                 }
                 page.next_cursor
@@ -980,6 +1037,71 @@ fn resource_text(result: ReadResourceResult) -> Result<ResourceText, ServiceErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MustNotSerialize;
+
+    impl serde::Serialize for MustNotSerialize {
+        fn serialize<S>(&self, _: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            panic!("metadata budget is exhausted");
+        }
+    }
+
+    #[test]
+    fn auxiliary_metadata_budget_counts_escaped_json_and_stops_after_overflow() {
+        let item = "quote \" and newline\n";
+        let size = serde_json::to_vec(&item).unwrap().len();
+        let mut byte_limited = MetadataBudget {
+            remaining_items: 3,
+            remaining_bytes: size,
+        };
+        assert!(byte_limited.admit(&item));
+        assert_eq!(byte_limited.remaining_bytes, 0);
+        assert!(!byte_limited.admit(&item));
+        assert!(!byte_limited.admit(&MustNotSerialize));
+
+        let mut item_limited = MetadataBudget {
+            remaining_items: 1,
+            remaining_bytes: size * 2,
+        };
+        assert!(item_limited.admit(&item));
+        assert!(!item_limited.admit(&MustNotSerialize));
+    }
+
+    #[tokio::test]
+    async fn auxiliary_refresh_stays_pending_for_lookups_and_retries_after_cancellation() {
+        use std::sync::atomic::Ordering;
+        use std::task::Poll;
+
+        let cache = AuxiliaryCache::default();
+        cache.ensure_with(|| async { Catalogue::default() }).await;
+        let old = cache.get().unwrap();
+        cache.stale.store(true, Ordering::Release);
+
+        {
+            let mut refresh = std::pin::pin!(cache.ensure_with(std::future::pending));
+            assert_eq!(futures::poll!(&mut refresh), Poll::Pending);
+            assert!(cache.is_stale(), "lookups must wait for this refresh");
+            assert!(!cache.needs_background_discovery());
+            let mut lookup =
+                std::pin::pin!(cache.ensure_with(|| async {
+                    panic!("a second RPC must wait for the active refresh")
+                }));
+            assert_eq!(futures::poll!(&mut lookup), Poll::Pending);
+        }
+
+        assert!(
+            cache.is_stale(),
+            "cancellation must restore the refresh request"
+        );
+        assert!(cache.needs_background_discovery());
+        cache.ensure_with(|| async { Catalogue::default() }).await;
+        assert!(!cache.is_stale());
+        assert!(!std::sync::Arc::ptr_eq(&old, &cache.get().unwrap()));
+    }
+
     #[test]
     fn auxiliary_identity_preserves_native_policy_denies_without_cross_grants() {
         use crate::permission::checker::{

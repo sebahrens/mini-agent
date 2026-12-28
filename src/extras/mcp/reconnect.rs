@@ -297,12 +297,6 @@ impl ServerLink {
                     if self.retired.load(Ordering::Acquire) {
                         return Err(retired());
                     }
-                    // The caches stay the original ones: relist/rediscover from the
-                    // new connection at next use and follow its notifications.
-                    conn.tools
-                        .adopt_replacement(handle.elicitation.tools_changed.clone());
-                    conn.auxiliary
-                        .adopt_replacement(handle.elicitation.auxiliary_changed.clone());
                     let fresh = Conn {
                         peer: handle.peer(),
                         elicitation: handle.elicitation.clone(),
@@ -310,8 +304,17 @@ impl ServerLink {
                         auxiliary: Arc::clone(&conn.auxiliary),
                     };
                     let previous = lock(&self.replacement).replace(handle);
+                    {
+                        // An initializer consuming either invalidation must
+                        // see this peer when it samples the current connection.
+                        let mut current = lock(&self.current);
+                        conn.tools
+                            .adopt_replacement(fresh.elicitation.tools_changed.clone());
+                        conn.auxiliary
+                            .adopt_replacement(fresh.elicitation.auxiliary_changed.clone());
+                        *current = fresh.clone();
+                    }
                     drop(previous);
-                    *lock(&self.current) = fresh.clone();
                     self.generation.fetch_add(1, Ordering::AcqRel);
                     *lock(&self.failed) = None;
                     self.failed_cycles.store(0, Ordering::Release);
@@ -997,6 +1000,50 @@ mod tests {
             .unwrap();
         assert!(original.tools.is_stale());
         assert_eq!(names(original.cached_tools().await.unwrap()), ["tool_v2"]);
+        assert!(!original.tools.is_stale());
+    }
+
+    #[tokio::test]
+    async fn queued_tool_collection_lists_from_the_replacement_after_admission() {
+        let Some((url, initializes)) = serve_catalogue().await else {
+            return;
+        };
+        let original = linked(&url).await;
+        assert_eq!(
+            original.cached_tools().await.unwrap().entries[0]
+                .definition
+                .name
+                .as_ref(),
+            "tool_v1"
+        );
+        let manager = super::super::McpClientManager::from_handles(vec![original]);
+        let original = &manager.handles[0];
+        let sem = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut collecting = std::pin::pin!(manager.collect_tools_with_admission(
+            None,
+            None,
+            super::super::McpToolTimeouts::default(),
+            sem.clone(),
+        ));
+        assert!(futures::poll!(&mut collecting).is_pending());
+
+        dropped(original).await;
+        original
+            .link
+            .as_ref()
+            .unwrap()
+            .ensure_connected()
+            .await
+            .unwrap();
+        assert_eq!(initializes.load(Ordering::SeqCst), 2);
+        assert!(original.tools.is_stale());
+        sem.add_permits(1);
+
+        let tools = tokio::time::timeout(Duration::from_secs(5), collecting)
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].registered_name.as_str(), "tool_v2");
         assert!(!original.tools.is_stale());
     }
 

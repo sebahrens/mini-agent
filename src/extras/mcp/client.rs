@@ -371,6 +371,11 @@ pub(crate) async fn list_bounded_tools(
     Ok(Arc::new(listed))
 }
 
+pub(crate) fn tools_unsupported(peer: &Peer<RoleClient>) -> bool {
+    peer.peer_info()
+        .is_some_and(|info| info.capabilities.tools.is_none())
+}
+
 pub(crate) fn bound_listed_tools(tools: Vec<Tool>) -> ListedTools {
     let entries = tools
         .into_iter()
@@ -402,7 +407,7 @@ pub(crate) fn bound_listed_tools(tools: Vec<Tool>) -> ListedTools {
 /// connection's client handler, which sets it when the notification arrives.
 #[derive(Default)]
 pub(crate) struct ToolListCache {
-    cell: Mutex<Arc<tokio::sync::OnceCell<Arc<ListedTools>>>>,
+    listing: Mutex<ToolListGeneration>,
     changed: Arc<std::sync::atomic::AtomicBool>,
     /// `tools/list_changed` flag of a reconnect replacement connection; read
     /// and consumed together with `changed`.
@@ -412,6 +417,12 @@ pub(crate) struct ToolListCache {
     /// never answers `tools/list` costs its timeout once, not on every agent
     /// build.
     failed_at: Mutex<Option<std::time::Instant>>,
+}
+
+#[derive(Default)]
+struct ToolListGeneration {
+    cell: Arc<tokio::sync::OnceCell<Arc<ListedTools>>>,
+    previous: Option<Arc<ListedTools>>,
 }
 
 /// How long a failed `tools/list` is not retried unless the server announces
@@ -429,13 +440,13 @@ impl ToolListCache {
     /// Tools in the cached listing, without any RPC; `None` before the first
     /// successful listing.
     pub(crate) fn cached_count(&self) -> Option<usize> {
-        let cell = self.cell.lock().unwrap_or_else(|e| e.into_inner());
-        cell.get().map(|listed| listed.entries.len())
+        let listing = self.listing.lock().unwrap_or_else(|e| e.into_inner());
+        listing.cell.get().map(|listed| listed.entries.len())
     }
 
     pub(crate) fn with_flag(changed: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
-            cell: Mutex::default(),
+            listing: Mutex::default(),
             changed,
             adopted: Mutex::default(),
             failed_at: Mutex::default(),
@@ -467,8 +478,13 @@ impl ToolListCache {
         self.set_failed(false);
     }
 
+    #[cfg(test)]
     fn current(&self) -> Arc<tokio::sync::OnceCell<Arc<ListedTools>>> {
-        self.cell.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.listing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cell
+            .clone()
     }
 
     /// Whether the server announced a changed tool list since the last listing.
@@ -501,44 +517,54 @@ impl ToolListCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<ListedTools>, ServiceError>>,
     {
-        let mut previous = None;
-        let adopted = self
-            .adopted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::AcqRel));
-        if self
-            .changed
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-            || adopted
-        {
-            let mut cell = self.cell.lock().unwrap_or_else(|e| e.into_inner());
-            previous = cell.get().cloned();
-            *cell = Arc::new(tokio::sync::OnceCell::new());
-        }
-        let cell = self.current();
-        match cell.get_or_try_init(list).await {
-            Ok(listed) => {
-                self.set_failed(false);
-                Ok(CachedListing {
-                    listed: listed.clone(),
-                    kept_previous: None,
-                })
+        let (cell, previous) = {
+            let mut listing = self.listing.lock().unwrap_or_else(|e| e.into_inner());
+            let adopted = self
+                .adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::AcqRel));
+            if self
+                .changed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                || adopted
+            {
+                if let Some(listed) = listing.cell.get() {
+                    listing.previous = Some(listed.clone());
+                }
+                listing.cell = Arc::new(tokio::sync::OnceCell::new());
             }
-            Err(error) => match previous {
-                Some(previous) => {
-                    let _ = cell.set(previous.clone());
-                    Ok(CachedListing {
-                        listed: previous,
-                        kept_previous: Some(error),
-                    })
+            (listing.cell.clone(), listing.previous.clone())
+        };
+        let mut kept_previous = None;
+        let result = cell
+            .get_or_try_init(|| {
+                let kept_previous = &mut kept_previous;
+                async move {
+                    match (list().await, previous) {
+                        (Err(error), Some(previous)) => {
+                            *kept_previous = Some(error);
+                            Ok(previous)
+                        }
+                        (result, _) => result,
+                    }
                 }
-                None => {
-                    self.set_failed(true);
-                    Err(error)
-                }
-            },
+            })
+            .await;
+        let mut generation = self.listing.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&generation.cell, &cell) {
+            if result.is_ok() {
+                generation.previous = None;
+            }
+            self.set_failed(result.is_err());
+        }
+        match result {
+            Ok(listed) => Ok(CachedListing {
+                listed: listed.clone(),
+                kept_previous,
+            }),
+            Err(error) => Err(error),
         }
     }
 }
@@ -1432,7 +1458,7 @@ impl McpClientHandle {
     /// [`RpcClient`](super::catalogue::RpcClient) capture with a weak liveness
     /// witness, so retirement ends it at the next request boundary.
     pub(crate) fn spawn_auxiliary_discovery(&self) {
-        if self.auxiliary.initialized() && !self.auxiliary.is_stale() {
+        if !self.auxiliary.needs_background_discovery() {
             return;
         }
         let cache = Arc::clone(&self.auxiliary);
@@ -1465,21 +1491,22 @@ impl McpClientHandle {
     /// The cached listing of this connection generation, listing (and
     /// bounding) once on first use. Same cell the agent build fills.
     pub async fn cached_tools(&self) -> Result<Arc<ListedTools>, ServiceError> {
-        // The live generation's peer (like the agent build path): after a
-        // reconnect the original peer is closed and listing on it would fail
-        // and consume the reconnect staleness flag.
-        let peer = self.live_peer();
         self.tools
-            .get_or_list(|| {
-                list_bounded_tools(
-                    &peer,
-                    self.options.list_timeout(MCP_LIST_TOOLS_TIMEOUT),
-                    &self.options,
-                    self.defer,
-                )
-            })
+            .get_or_list(|| self.list_live_tools(self.options.list_timeout(MCP_LIST_TOOLS_TIMEOUT)))
             .await
             .map(|cached| cached.listed)
+    }
+
+    /// Sample the peer after the listing cache admits this initializer.
+    pub(crate) async fn list_live_tools(
+        &self,
+        timeout: Duration,
+    ) -> Result<Arc<ListedTools>, ServiceError> {
+        let peer = self.live_peer();
+        if tools_unsupported(&peer) {
+            return Ok(Arc::new(bound_listed_tools(Vec::new())));
+        }
+        list_bounded_tools(&peer, timeout, &self.options, self.defer).await
     }
 }
 
@@ -2289,6 +2316,38 @@ fn is_restricted_ipv4(address: Ipv4Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn tool_list_cache_preserves_fallback_after_a_dropped_relist() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+
+        let changed = Arc::new(AtomicBool::new(false));
+        let cache = super::ToolListCache::with_flag(changed.clone());
+        let original = Arc::new(super::bound_listed_tools(Vec::new()));
+        cache
+            .get_or_list(|| async { Ok(original.clone()) })
+            .await
+            .unwrap();
+        changed.store(true, Ordering::Release);
+        {
+            let mut refresh = std::pin::pin!(cache.get_or_list(std::future::pending));
+            assert!(matches!(futures::poll!(&mut refresh), Poll::Pending));
+        }
+
+        let relisted = cache
+            .get_or_list(|| async { Err(super::ServiceError::UnexpectedResponse) })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&relisted.listed, &original));
+        assert!(matches!(
+            relisted.kept_previous,
+            Some(super::ServiceError::UnexpectedResponse)
+        ));
+        assert!(Arc::ptr_eq(&cache.get().unwrap(), &original));
+        assert!(!cache.recent_failure());
+    }
+
     #[tokio::test]
     async fn stdout_lines_are_capped_but_long_streams_of_short_lines_are_not() {
         use tokio::io::AsyncReadExt as _;

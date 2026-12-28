@@ -801,12 +801,22 @@ impl McpClientManager {
         ask_tx: Option<AskSender>,
         timeouts: McpToolTimeouts,
     ) -> Vec<McpTool> {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_MCP_TOOL_CONCURRENCY));
+        self.collect_tools_with_admission(permission, ask_tx, timeouts, semaphore)
+            .await
+    }
+
+    async fn collect_tools_with_admission(
+        &self,
+        permission: Option<PermCheck>,
+        ask_tx: Option<AskSender>,
+        timeouts: McpToolTimeouts,
+        sem: Arc<tokio::sync::Semaphore>,
+    ) -> Vec<McpTool> {
         tracing::debug!("MCP collecting tools from {} handles", self.handles.len());
         if self.handles.is_empty() {
             return Vec::new();
         }
-
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_MCP_TOOL_CONCURRENCY));
 
         // Clone per-handle state (Peer is an Arc wrapper; cloning is cheap).
         // Futures are built in handle order, which is already sorted by server
@@ -816,9 +826,6 @@ impl McpClientManager {
             .iter()
             .map(|handle| {
                 let sem = sem.clone();
-                // The live generation's peer: after a reconnect, tools are
-                // relisted from the replacement connection.
-                let peer = handle.live_peer();
                 let listed = handle.tools.clone();
                 let server_name = handle.server_name.clone();
                 let trusted_identity = handle.trusted_identity;
@@ -827,30 +834,25 @@ impl McpClientManager {
                 let liveness = Arc::downgrade(&handle.liveness);
                 let list_timeout = handle.options.list_timeout(timeouts.list);
                 let call_timeout = handle.options.tool_timeout(timeouts.call);
-                let options = handle.options.clone();
-                let defer = handle.defer;
-                let live_peer = peer.clone();
                 let reconnect = handle.link.clone();
                 if let Some(link) = &reconnect {
                     link.bind_health(self.health.clone());
                 }
-                // A link-managed server may have a closed transport that the
-                // tool re-establishes before sending, so only handle
-                // retirement counts as not live for it.
-                let reconnects = reconnect.is_some();
-                let client_is_live: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                    liveness.upgrade().is_some() && (reconnects || !live_peer.is_transport_closed())
-                });
-                // A server that did not advertise the tools capability has no
-                // `tools/list` to answer; asking it only produces an error.
-                let tools_unsupported = peer
-                    .peer_info()
-                    .is_some_and(|info| info.capabilities.tools.is_none());
                 let attempt = self
                     .health
                     .begin(&server_name, health::AttemptKind::Catalogue);
                 async move {
                     let _permit = sem.acquire_owned().await;
+                    // Reconnect can replace the peer while admission waits.
+                    let peer = handle.live_peer();
+                    let tools_unsupported = client::tools_unsupported(&peer);
+                    let live_peer = peer.clone();
+                    // Reconnecting tools can recover a closed transport.
+                    let reconnects = reconnect.is_some();
+                    let client_is_live: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                        liveness.upgrade().is_some()
+                            && (reconnects || !live_peer.is_transport_closed())
+                    });
                     // The failure of the previous collection was already
                     // reported; do not ask (and wait) again within the backoff.
                     let repeat_failure = !tools_unsupported && listed.recent_failure();
@@ -865,9 +867,7 @@ impl McpClientManager {
                         })
                     } else {
                         listed
-                            .get_or_list(|| {
-                                client::list_bounded_tools(&peer, list_timeout, &options, defer)
-                            })
+                            .get_or_list(|| handle.list_live_tools(list_timeout))
                             .await
                     };
                     let (result, kept_previous) = match cached {
