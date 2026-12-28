@@ -96,17 +96,28 @@ class Session:
                 record = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+                continue
             kind = record.get("type")
             if kind == "control_response":
-                body = record.get("response") or {}
+                body = record.get("response")
+                if not isinstance(body, dict) or not isinstance(body.get("request_id"), str):
+                    continue
                 with self._lock:
-                    waiter = self._pending.pop(body.get("request_id"), None)
+                    waiter = self._pending.pop(body["request_id"], None)
                 if waiter is not None:
                     waiter.put(body)
-            elif kind == "control_request" and (record.get("request") or {}).get("subtype") == "can_use_tool":
-                threading.Thread(target=self._answer_permission, args=(record,), daemon=True).start()
-            else:
-                self._records.put(record)
+                continue
+            if kind == "control_request":
+                request = record.get("request")
+                if (not isinstance(record.get("request_id"), str)
+                        or not isinstance(request, dict)
+                        or not isinstance(request.get("subtype"), str)):
+                    continue
+                if request["subtype"] == "can_use_tool":
+                    threading.Thread(target=self._answer_permission, args=(record,), daemon=True).start()
+                    continue
+            self._records.put(record)
         with self._lock:
             waiters = list(self._pending.values())
             self._pending.clear()

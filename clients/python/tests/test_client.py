@@ -1,5 +1,8 @@
+import json
 import os
+import queue
 import sys
+import threading
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -58,6 +61,24 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ControlError):
             session.interrupt()
         self.assertEqual(list(session.messages()), [])
+
+    def test_malformed_stdout_records_do_not_interrupt_delivery_or_eof(self):
+        records = [
+            None,
+            {"type": 1},
+            {"type": "control_response", "response": {"request_id": []}},
+            {"type": "control_request", "request_id": "bad", "request": "bad"},
+            {"type": "control_request", "request": {"subtype": "can_use_tool"}},
+            {"type": "future_record", "extra": True},
+            {"type": "result", "result": "ok"},
+        ]
+        stdout = "".join(json.dumps(record) + "\n" for record in records)
+        with Session(sys.executable, argv=["-c", f"print({stdout!r}, end='')"]) as session:
+            received = queue.Queue()
+            threading.Thread(
+                target=lambda: received.put(list(session.messages())), daemon=True,
+            ).start()
+            self.assertEqual(received.get(timeout=5), records[-2:])
 
 
 if __name__ == "__main__":

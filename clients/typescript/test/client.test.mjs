@@ -52,3 +52,27 @@ test('requests fail once the process has exited', async () => {
   await assert.rejects(session.interrupt());
   assert.equal(await session.next(), undefined);
 });
+
+test('malformed stdout records do not interrupt delivery or EOF', { timeout: 5000 }, async () => {
+  const records = [
+    null,
+    { type: 1 },
+    { type: 'control_response', response: { request_id: [] } },
+    { type: 'control_request', request_id: 'bad', request: 'bad' },
+    { type: 'control_request', request: { subtype: 'can_use_tool' } },
+    { type: 'future_record', extra: true },
+    { type: 'result', result: 'ok' },
+  ];
+  const stdout = records.map((record) => JSON.stringify(record)).join('\n') + '\n';
+  const session = new Session({
+    binary: process.execPath,
+    argv: ['-e', `process.stdout.write(${JSON.stringify(stdout)})`],
+  });
+  try {
+    const received = [];
+    for await (const record of session.messages()) received.push(record);
+    assert.deepEqual(received, records.slice(-2));
+  } finally {
+    await session.close();
+  }
+});

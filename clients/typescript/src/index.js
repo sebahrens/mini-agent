@@ -62,8 +62,10 @@ export class Session {
   #line(line) {
     let record;
     try { record = JSON.parse(line); } catch { return; }
+    if (!isRecord(record)) return;
     if (record.type === 'control_response') {
-      const body = record.response ?? {};
+      const body = record.response;
+      if (typeof body?.request_id !== 'string') return;
       const entry = this.pending.get(body.request_id);
       if (entry) {
         this.pending.delete(body.request_id);
@@ -72,9 +74,12 @@ export class Session {
       }
       return;
     }
-    if (record.type === 'control_request' && record.request?.subtype === 'can_use_tool') {
-      void this.#answerPermission(record);
-      return;
+    if (record.type === 'control_request') {
+      if (typeof record.request_id !== 'string' || typeof record.request?.subtype !== 'string') return;
+      if (record.request.subtype === 'can_use_tool') {
+        void this.#answerPermission(record);
+        return;
+      }
     }
     this.#push(record);
   }

@@ -247,4 +247,16 @@ describe('long command lists', () => {
     expect(session.commands()).toHaveLength(MAX_COMMANDS);
     expect(session.droppedCommands()).toBe(44);
   });
+
+  it('uses the latest exact-session advertisement buffered before session/new responds', () => {
+    const router = new SessionUpdateRouter();
+    router.begin();
+    router.receive({ sessionId: 'new', update: { sessionUpdate: 'available_commands_update', availableCommands: advertised(1) } });
+    const commands = advertised(MAX_COMMANDS + 2);
+    router.receive({ sessionId: 'new', update: { sessionUpdate: 'available_commands_update', availableCommands: commands } });
+    router.receive({ sessionId: 'foreign', update: { sessionUpdate: 'available_commands_update', availableCommands: advertised(0) } });
+    const session = router.finish({} as acp.ClientContext, 'new');
+    expect(session.commands()).toEqual(commands.slice(0, MAX_COMMANDS));
+    expect(session.droppedCommands()).toBe(2);
+  });
 });

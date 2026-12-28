@@ -70,7 +70,12 @@ export class PublicProtocolSession implements ConversationSession {
   constructor(private readonly client: acp.ClientContext, readonly sessionId: string,
     private readonly router: SessionUpdateRouter, private replay: acp.SessionUpdate[],
     private options: readonly acp.SessionConfigOption[] = [],
-    private modeState: acp.SessionModeState | undefined = undefined) {}
+    private modeState: acp.SessionModeState | undefined = undefined) {
+    // The agent can advertise commands before session/new returns.
+    for (const update of replay) {
+      if (update.sessionUpdate === 'available_commands_update') { this.setCommands(update.availableCommands); }
+    }
+  }
 
   private availableCommands: readonly acp.AvailableCommand[] = [];
   private commandsDropped = 0;
@@ -83,12 +88,16 @@ export class PublicProtocolSession implements ConversationSession {
       this.modeState = { ...this.modeState, currentModeId: update.currentModeId };
     }
     if (update.sessionUpdate === 'available_commands_update') {
-      this.availableCommands = update.availableCommands.slice(0, MAX_COMMANDS);
-      this.commandsDropped = Math.max(0, update.availableCommands.length - MAX_COMMANDS);
+      this.setCommands(update.availableCommands);
     }
     if (this.subscriber) { this.subscriber(update); return; }
     this.bufferIdleUpdate(update);
     this.router.reportIdle?.(this.sessionId, update);
+  }
+
+  private setCommands(commands: readonly acp.AvailableCommand[]): void {
+    this.availableCommands = commands.slice(0, MAX_COMMANDS);
+    this.commandsDropped = commands.length - this.availableCommands.length;
   }
 
   /**
