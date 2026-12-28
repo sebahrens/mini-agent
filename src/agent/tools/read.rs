@@ -903,8 +903,22 @@ impl ReadTool {
             }
             let start = args.character_offset.unwrap_or(1).saturating_sub(1);
             let count = args.character_limit.unwrap_or(16_000);
+            let mut bounded_reader = (&mut reader).take(text_len);
+            let mut head = Vec::new();
+            if !utf16_bom {
+                // The requested window may finish before the binary bytes or
+                // start after them. Inspect the prefix before selecting it.
+                (&mut bounded_reader)
+                    .take(NUL_SNIFF_BYTES)
+                    .read_to_end(&mut head)
+                    .await?;
+                let nuls = head.iter().filter(|byte| **byte == 0).count();
+                if nuls > 0 {
+                    return Err(binary_nul(&path, nuls * 4 >= head.len()));
+                }
+            }
             let window = read_character_window(
-                (&mut reader).take(text_len),
+                std::io::Cursor::new(head).chain(bounded_reader),
                 start,
                 count,
                 self.max_text_file_size,
@@ -1813,6 +1827,38 @@ mod tests {
         let shown = tool.call(args(&latin1)).await.unwrap();
         assert!(shown.contains("invalid UTF-8"), "{shown}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn character_window_sniffs_for_binary_nuls_even_outside_the_window() {
+        let dir = crate::tests::OwnedTestDirectory::new("character-window-binary");
+        let binary = dir.path().join("binary.txt");
+        std::fs::write(&binary, b"head\0tail").unwrap();
+        let tool = ReadTool::new(None, None, None, 100);
+        let args = |path: &std::path::Path, start| ReadArgs {
+            pages: None,
+            raw_notebook: false,
+            visual: false,
+            full_resolution: false,
+            character_offset: Some(start),
+            character_limit: Some(2),
+            path: path.to_string_lossy().into_owned(),
+            offset: None,
+            limit: None,
+        };
+        for start in [1, 6] {
+            let error = tool
+                .call(args(&binary, start))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("NUL"), "{error}");
+        }
+
+        let utf16 = dir.path().join("utf16.txt");
+        std::fs::write(&utf16, b"\xFF\xFEh\0i\0\n\0").unwrap();
+        let shown = tool.call(args(&utf16, 1)).await.unwrap();
+        assert!(shown.contains("\nhi\n"), "{shown}");
     }
 
     #[tokio::test]

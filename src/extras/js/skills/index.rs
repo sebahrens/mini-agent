@@ -646,8 +646,8 @@ impl ImmutableSkillIndex {
             if pure_only && entry.artifact.capability.tier != CapabilityTier::Pure {
                 continue;
             }
-            if !seen_lineages.insert(entry.lineage_key.clone())
-                || !seen_semantics.insert(entry.semantic_key.clone())
+            if seen_lineages.contains(&entry.lineage_key)
+                || seen_semantics.contains(&entry.semantic_key)
             {
                 continue;
             }
@@ -658,6 +658,8 @@ impl ImmutableSkillIndex {
             {
                 continue;
             }
+            seen_lineages.insert(entry.lineage_key.clone());
+            seen_semantics.insert(entry.semantic_key.clone());
             manifest_bytes = next_manifest;
             source_bytes = next_source;
             selected.push(ScoredSkill {

@@ -208,10 +208,18 @@ fn vector_bytes(values: &[f32]) -> Vec<u8> {
 }
 
 fn built_index(temp: &TempPaths) -> (ImmutableSkillIndex, SkillArtifact, SkillArtifact) {
-    let mut store = SkillStore::open_at(&temp.paths).unwrap();
     let json = artifact("parseJson", "Parse JSON documents safely.", "json");
     let csv = artifact("parseCsv", "Parse comma separated tables.", "csv");
-    for (skill, vector) in [(&json, [1.0, 0.0]), (&csv, [0.0, 1.0])] {
+    let index = build_fixture_index(temp, [(&json, [1.0, 0.0]), (&csv, [0.0, 1.0])]);
+    (index, json, csv)
+}
+
+fn build_fixture_index<const N: usize>(
+    temp: &TempPaths,
+    fixtures: [(&SkillArtifact, [f32; 2]); N],
+) -> ImmutableSkillIndex {
+    let mut store = SkillStore::open_at(&temp.paths).unwrap();
+    for (skill, vector) in fixtures {
         store.insert_verified(skill).unwrap();
         store
             .store_embedding(
@@ -243,11 +251,7 @@ fn built_index(temp: &TempPaths) -> (ImmutableSkillIndex, SkillArtifact, SkillAr
             (skill, embedding, metadata)
         })
         .collect();
-    (
-        ImmutableSkillIndex::build(7, model, store.database_path(), rows).unwrap(),
-        json,
-        csv,
-    )
+    ImmutableSkillIndex::build(7, model, store.database_path(), rows).unwrap()
 }
 
 #[test]
@@ -469,6 +473,34 @@ fn skill_index_lifecycle_floor_and_budgets_can_return_zero() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn skill_index_selects_a_fitting_variant_after_an_oversized_match() {
+    let temp = TempPaths::new("index-budget-fallback");
+    let fitting = artifact("parseJson", "Parse JSON documents safely.", "json");
+    let oversized = SkillArtifact::new(
+        format!("{}\n/* {} */", fitting.source, "padding ".repeat(64)),
+        fitting.description.clone(),
+        fitting.tags.clone(),
+        fitting.exports.clone(),
+        fitting.tests.clone(),
+        CapabilityManifest::pure(),
+    )
+    .unwrap();
+    let index = build_fixture_index(&temp, [(&oversized, [1.0, 0.0]), (&fitting, [0.8, 0.6])]);
+    let mut policy = RetrievalPolicy {
+        lexical_candidate_limit: 0,
+        ..RetrievalPolicy::default()
+    };
+    let uncapped = index.search("parse JSON", &[1.0, 0.0], &policy).unwrap();
+    assert_eq!(uncapped.len(), 1);
+    assert_eq!(uncapped[0].artifact.id, oversized.id);
+
+    policy.source_byte_budget = fitting.source.len();
+    let capped = index.search("parse JSON", &[1.0, 0.0], &policy).unwrap();
+    assert_eq!(capped.len(), 1);
+    assert_eq!(capped[0].artifact.id, fitting.id);
 }
 
 #[test]

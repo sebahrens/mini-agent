@@ -512,6 +512,7 @@ impl Notebook {
                     cell.set("cell_type", &new_kind, layout)?;
                     if new_kind == "code" {
                         // Entering code: the fields nbformat requires of one.
+                        cell.0.remove("attachments");
                         cell.set("outputs", &Vec::<u8>::new(), layout)?;
                         cell.set("execution_count", &Option::<u64>::None, layout)?;
                     } else if kind == "code" {
@@ -1250,7 +1251,7 @@ impl Tool for NotebookTool {
         "path":{"type":"string"},"mode":{"type":"string","enum":["replace","insert","delete"]},
         "cell_index":{"type":"integer","minimum":0},"cell_id":{"type":"string","maxLength":64},
         "source":{"type":"string","description":"Literal new source; required for replace/insert"},
-        "cell_type":{"type":"string","enum":["code","markdown","raw"],"description":"Insert: type of the new cell (default code). Replace: converts the cell to this type (outputs/execution_count are dropped when leaving code and added when entering it)"}},"required":["path","mode"]})
+        "cell_type":{"type":"string","enum":["code","markdown","raw"],"description":"Insert: type of the new cell (default code). Replace: converts the cell to this type. Leaving code removes outputs and execution_count. Entering code removes attachments and initializes outputs and execution_count."}},"required":["path","mode"]})
     }
     async fn call(&self, args: NotebookArgs) -> Result<String, ToolError> {
         Ok(self.apply(args, &ToolCallExtensions::new()).await?.output)
@@ -1302,6 +1303,33 @@ mod tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+    #[test]
+    fn notebook_conversion_removes_attachments_only_when_entering_code() {
+        let original: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        let mut to_raw = by_id(NotebookMode::Replace, "second", Some("raw source"));
+        to_raw.cell_type = Some("raw".into());
+        let raw = transformed(FIXTURE, to_raw);
+        let raw_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(raw_json["cells"][1]["cell_type"], "raw");
+        assert_eq!(
+            raw_json["cells"][1]["attachments"],
+            original["cells"][1]["attachments"]
+        );
+
+        for input in [FIXTURE, raw.as_str()] {
+            let mut to_code = by_id(NotebookMode::Replace, "second", Some("1 + 1"));
+            to_code.cell_type = Some("code".into());
+            let output = transformed(input, to_code);
+            let notebook: serde_json::Value = serde_json::from_str(&output).unwrap();
+            let cell = &notebook["cells"][1];
+            assert_eq!(cell["cell_type"], "code");
+            assert_eq!(cell["id"], "second");
+            assert_eq!(cell["metadata"], original["cells"][1]["metadata"]);
+            assert!(cell.get("attachments").is_none());
+            assert_eq!(cell["outputs"], serde_json::json!([]));
+            assert_eq!(cell.get("execution_count"), Some(&serde_json::Value::Null));
+        }
     }
     #[test]
     fn notebook_replace_preserves_raw_outputs_metadata_attachments_and_source_shape() {
