@@ -4,6 +4,7 @@ import queue
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from mini_agent_client import ControlError, Session, build_args  # noqa: E402
@@ -62,6 +63,17 @@ class ClientTests(unittest.TestCase):
             session.interrupt()
         self.assertEqual(list(session.messages()), [])
 
+    def test_timed_out_controls_release_their_pending_queues(self):
+        with fake() as session:
+            self.assertEqual(session.initialize(), {"protocol": "mini-agent-control/1"})
+            with patch("mini_agent_client._CONTROL_TIMEOUT_SECS", 0.01):
+                for _ in range(3):
+                    with self.assertRaises(queue.Empty):
+                        session.control("no_reply")
+            with session._lock:
+                self.assertEqual(session._pending, {})
+            self.assertEqual(session.initialize(), {"protocol": "mini-agent-control/1"})
+
     def test_malformed_stdout_records_do_not_interrupt_delivery_or_eof(self):
         records = [
             None,
@@ -72,8 +84,8 @@ class ClientTests(unittest.TestCase):
             {"type": "future_record", "extra": True},
             {"type": "result", "result": "ok"},
         ]
-        stdout = "".join(json.dumps(record) + "\n" for record in records)
-        with Session(sys.executable, argv=["-c", f"print({stdout!r}, end='')"]) as session:
+        stdout = b"\xff\n" + "".join(json.dumps(record) + "\n" for record in records).encode("utf-8")
+        with Session(sys.executable, argv=["-c", f"import sys; sys.stdout.buffer.write({stdout!r})"]) as session:
             received = queue.Queue()
             threading.Thread(
                 target=lambda: received.put(list(session.messages())), daemon=True,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type * as acp from '@agentclientprotocol/sdk';
 import { ChatViewModel, MAX_ENTRIES } from '../src/chatViewModel';
 import { ChatViewController, parseViewMessage, renderChatHtml } from '../src/chatView';
@@ -75,6 +75,43 @@ describe('chat view page and controller', () => {
     // The plan stays visible after the turn ended.
     expect(last.plan).toHaveLength(1);
     expect(last.busy).toBe(false);
+  });
+
+  it('publishes a burst once while streaming and flushes pending output on settlement', async () => {
+    vi.useFakeTimers();
+    try {
+      let emit!: (update: acp.SessionUpdate) => void;
+      let settle!: (reason: string) => void;
+      const pending = new Promise<string>(resolve => { settle = resolve; });
+      const post = vi.fn<(state: ReturnType<ChatViewModel['snapshot']>) => void>();
+      const controller = new ChatViewController({
+        post,
+        openPath: () => undefined,
+        runPrompt: (_text, onUpdate) => { emit = onUpdate; return pending; },
+      });
+      controller.handle({ type: 'send', text: 'go' });
+      for (let index = 0; index < 1000; index += 1) {
+        emit({ sessionUpdate: 'agent_message_chunk', content: text('x') });
+      }
+      expect(post).toHaveBeenCalledTimes(1);
+      await vi.runOnlyPendingTimersAsync();
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(post.mock.lastCall?.[0]).toMatchObject({
+        busy: true, entries: [{ kind: 'user', text: 'go' }, { kind: 'agent', text: 'x'.repeat(1000) }],
+      });
+
+      emit({ sessionUpdate: 'agent_message_chunk', content: text('done') });
+      settle('end_turn');
+      await pending;
+      expect(post).toHaveBeenCalledTimes(3);
+      expect(post.mock.lastCall?.[0]).toMatchObject({
+        busy: false, entries: [{ kind: 'user', text: 'go' }, { kind: 'agent', text: 'x'.repeat(1000) + 'done' }],
+      });
+      await vi.runOnlyPendingTimersAsync();
+      expect(post).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

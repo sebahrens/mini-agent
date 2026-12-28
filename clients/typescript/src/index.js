@@ -30,6 +30,7 @@ export class Session {
     this.nextId = 1;
     this.pending = new Map();
     this.queue = [];
+    this.readQueue = [];
     this.waiters = [];
     this.closed = false;
     const bin = options.binary ?? 'mini-agent';
@@ -43,15 +44,21 @@ export class Session {
       resolve({ code, signal });
     }));
     this.child.on('error', (error) => { this.error = error; this.#finish(); });
-    this.child.stdin.on('error', () => {});
+    this.child.stdin.on('error', (error) => {
+      this.#rejectPending(new Error('mini-agent stdin write failed', { cause: error }));
+    });
     createInterface({ input: this.child.stdout }).on('line', (line) => this.#line(line));
   }
 
   #finish() {
     this.closed = true;
-    for (const reject of this.pending.values()) reject.reject(new Error('mini-agent exited'));
-    this.pending.clear();
+    this.#rejectPending(new Error('mini-agent exited'));
     for (const waiter of this.waiters.splice(0)) waiter(undefined);
+  }
+
+  #rejectPending(error) {
+    for (const entry of this.pending.values()) entry.reject(error);
+    this.pending.clear();
   }
 
   #push(record) {
@@ -127,7 +134,13 @@ export class Session {
 
   /** Next record, or `undefined` once the process has exited and the queue is empty. */
   next() {
-    if (this.queue.length) return Promise.resolve(this.queue.shift());
+    if (!this.readQueue.length && this.queue.length) {
+      // Reverse each batch once, then pop in arrival order. New records
+      // accumulate separately while earlier readers drain that batch.
+      this.readQueue = this.queue.reverse();
+      this.queue = [];
+    }
+    if (this.readQueue.length) return Promise.resolve(this.readQueue.pop());
     if (this.closed) return Promise.resolve(undefined);
     return new Promise((resolve) => this.waiters.push(resolve));
   }

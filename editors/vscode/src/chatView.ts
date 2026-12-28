@@ -1,5 +1,7 @@
 import { ChatViewModel, type ChatSnapshot } from './chatViewModel';
 
+const SNAPSHOT_INTERVAL_MS = 33;
+
 /** Page for the Mini Agent view. Everything model-supplied is inserted with textContent. */
 export function renderChatHtml(nonce: string, cspSource: string): string {
   const csp = `default-src 'none'; style-src ${cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';`;
@@ -79,6 +81,7 @@ export interface ChatViewHost {
 export class ChatViewController {
   readonly model = new ChatViewModel();
   private abort: AbortController | undefined;
+  private snapshotTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly host: ChatViewHost) {}
 
@@ -86,7 +89,7 @@ export class ChatViewController {
     const message = parseViewMessage(raw);
     if (!message) { return; }
     switch (message.type) {
-      case 'ready': this.host.post(this.model.snapshot()); return;
+      case 'ready': this.postSnapshot(); return;
       case 'cancel': this.abort?.abort(); return;
       case 'open': this.host.openPath(message.path); return;
       case 'send': void this.send(message.text); return;
@@ -94,14 +97,14 @@ export class ChatViewController {
   }
 
   private async send(text: string): Promise<void> {
-    if (this.abort) { this.model.notice('Mini Agent is still working on the previous prompt.'); this.host.post(this.model.snapshot()); return; }
+    if (this.abort) { this.model.notice('Mini Agent is still working on the previous prompt.'); this.postSnapshot(); return; }
     this.abort = new AbortController();
     this.model.addUser(text);
-    this.host.post(this.model.snapshot());
+    this.postSnapshot();
     try {
       const reason = await this.host.runPrompt(text, update => {
         this.model.apply(update);
-        this.host.post(this.model.snapshot());
+        this.snapshotTimer ??= setTimeout(() => this.postSnapshot(), SNAPSHOT_INTERVAL_MS);
       }, this.abort.signal);
       this.model.finish(reason as never);
     } catch (error) {
@@ -109,7 +112,13 @@ export class ChatViewController {
       this.model.finish('error');
     } finally {
       this.abort = undefined;
-      this.host.post(this.model.snapshot());
+      this.postSnapshot();
     }
+  }
+
+  private postSnapshot(): void {
+    clearTimeout(this.snapshotTimer);
+    this.snapshotTimer = undefined;
+    this.host.post(this.model.snapshot());
   }
 }

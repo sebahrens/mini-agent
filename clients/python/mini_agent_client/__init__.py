@@ -16,6 +16,7 @@ PROTOCOL = "mini-agent-control/1"
 PermissionCallback = Callable[[str, Any, Dict[str, Any]], Dict[str, Any]]
 
 _END = object()
+_CONTROL_TIMEOUT_SECS = 30
 
 
 def build_args(
@@ -91,9 +92,10 @@ class Session:
 
     def _read(self) -> None:
         assert self._proc.stdout is not None
-        for line in self._proc.stdout:
+        # Decode per record so an invalid byte cannot discard neighboring lines.
+        for line in self._proc.stdout.buffer:
             try:
-                record = json.loads(line)
+                record = json.loads(line.decode("utf-8"))
             except ValueError:
                 continue
             if not isinstance(record, dict) or not isinstance(record.get("type"), str):
@@ -160,16 +162,17 @@ class Session:
             self._next_id += 1
             waiter: "queue.Queue[Any]" = queue.Queue(maxsize=1)
             self._pending[request_id] = waiter
-        sent = self._write({
-            "type": "control_request",
-            "request_id": request_id,
-            "request": {"subtype": subtype, **fields},
-        })
-        if not sent:
+        try:
+            if not self._write({
+                "type": "control_request",
+                "request_id": request_id,
+                "request": {"subtype": subtype, **fields},
+            }):
+                raise ControlError("mini-agent is not running")
+            body = waiter.get(timeout=_CONTROL_TIMEOUT_SECS)
+        finally:
             with self._lock:
                 self._pending.pop(request_id, None)
-            raise ControlError("mini-agent is not running")
-        body = waiter.get(timeout=30)
         if body is None:
             raise ControlError("mini-agent exited")
         if body.get("subtype") != "success":

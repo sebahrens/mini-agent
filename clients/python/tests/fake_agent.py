@@ -33,5 +33,7 @@ for line in sys.stdin:
             out({"type": "result", "is_error": True, "result": "interrupted"})
         elif sub == "initialize":
             out({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"protocol": "mini-agent-control/1"}}})
+        elif sub == "no_reply":
+            continue
         else:
             out({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": "unknown"}})

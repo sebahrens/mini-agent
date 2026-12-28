@@ -8,6 +8,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.type === 'user') {
     turnText = msg.message.content;
+    if (turnText.startsWith('burst ')) {
+      for (let index = 0; index < 2500; index++) out({ type: 'chunk', label: turnText, index });
+      return;
+    }
     out({ type: 'system', subtype: 'init', session_id: 's-1' });
     if (turnText === 'wait') return;
     turnAsk = 'perm_1';

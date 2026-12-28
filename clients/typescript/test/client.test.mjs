@@ -53,6 +53,52 @@ test('requests fail once the process has exited', async () => {
   assert.equal(await session.next(), undefined);
 });
 
+test('a failed input write rejects control without closing the output stream', async () => {
+  const session = new Session({
+    binary: process.execPath,
+    argv: ['-e', `
+      require('node:fs').closeSync(0);
+      console.log(JSON.stringify({ type: 'input_closed' }));
+      setTimeout(() => console.log(JSON.stringify({ type: 'still_running' })), 20);
+      setInterval(() => {}, 1000);
+    `],
+  });
+  let timer;
+  try {
+    assert.deepEqual(await session.next(), { type: 'input_closed' });
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('test timed out')), 1000);
+    });
+    await assert.rejects(Promise.race([session.initialize(), deadline]), /stdin write failed/);
+    await assert.rejects(Promise.race([session.initialize(), deadline]), /not running/);
+    assert.deepEqual(await session.next(), { type: 'still_running' });
+  } finally {
+    clearTimeout(timer);
+    session.child.kill();
+    await session.close();
+  }
+});
+
+test('drains buffered batches in arrival order, even when new records arrive mid-batch', { timeout: 5000 }, async () => {
+  const session = fakeSession();
+  try {
+    session.send('burst first');
+    await session.initialize();
+    assert.deepEqual(await session.next(), { type: 'chunk', label: 'burst first', index: 0 });
+    session.send('burst second');
+    await session.initialize();
+    await session.close();
+    for (const [label, start] of [['burst first', 1], ['burst second', 0]]) {
+      for (let index = start; index < 2500; index++) {
+        assert.deepEqual(await session.next(), { type: 'chunk', label, index });
+      }
+    }
+    assert.equal(await session.next(), undefined);
+  } finally {
+    await session.close();
+  }
+});
+
 test('malformed stdout records do not interrupt delivery or EOF', { timeout: 5000 }, async () => {
   const records = [
     null,
