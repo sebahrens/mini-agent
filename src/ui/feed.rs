@@ -923,21 +923,21 @@ impl Feed {
 
     /// Row spans `(block index, first row, row count)` of every block at `width`.
     fn block_row_spans(&self, width: usize) -> Vec<(usize, usize, usize)> {
-        let mut row = if self.pruned_blocks > 0 {
-            self.omitted_header_lines(width).len()
-        } else {
-            0
-        };
-        let mut spans = Vec::with_capacity(self.blocks.len());
-        for (index, block) in self.blocks.iter().enumerate() {
-            let len = block_segments(self, block, width)
-                .iter()
-                .map(|segment| segment.len())
-                .sum::<usize>();
-            spans.push((index, row, len));
-            row += len;
-        }
-        spans
+        let lines = self.lines(width);
+        let layout = self.layout_cache.borrow();
+        let layout = layout.as_ref().expect("full feed layout");
+        let row_at = |segment| lines.starts.get(segment).copied().unwrap_or(lines.len());
+        let mut segment = layout.notice_segments;
+        layout
+            .block_segments
+            .iter()
+            .enumerate()
+            .map(|(index, &segments)| {
+                let start = row_at(segment);
+                segment += segments;
+                (index, start, row_at(segment) - start)
+            })
+            .collect()
     }
 
     /// The block containing laid-out row `line` and the row's offset inside it.
@@ -1710,13 +1710,14 @@ impl Feed {
     /// omitted-blocks notice once it reaches the first block. Keeps every
     /// already laid-out row.
     fn prepend_blocks(&self, cache: LayoutCache, first: usize) -> LayoutCache {
-        if first >= cache.first_block {
+        let add_notice = first == 0 && self.pruned_blocks > 0 && cache.notice_segments == 0;
+        if first > cache.first_block || (first == cache.first_block && !add_notice) {
             return cache;
         }
         let width = cache.width;
         let mut lines = FeedLines::default();
         let mut notice_segments = 0;
-        if first == 0 && self.pruned_blocks > 0 {
+        if add_notice {
             lines.push(Arc::new(self.omitted_header_lines(width)));
             notice_segments = 1;
         }
@@ -2919,6 +2920,68 @@ mod progress_tests {
         (0..feed.block_count())
             .map(|index| feed.block_text(index).unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_complete_tail_layout_keeps_the_wrapped_retention_notice() {
+        let mut feed = Feed::new();
+        for _ in 0..MAX_FEED_BLOCKS {
+            feed.push_block(BlockStyle::System, "retained");
+        }
+        feed.push_block(BlockStyle::System, "retained");
+        feed.truncate_blocks(1);
+
+        let width = 12;
+        let notice = feed.omitted_header_lines(width);
+        assert!(notice.len() > 1);
+        let tail = feed.lines_tail(width, 20);
+        assert!(tail.is_complete());
+        assert_eq!(tail.len(), notice.len() + 1);
+        let hits = feed.search(width, "retained");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, notice.len());
+        assert_eq!(tail[hits[0].line].text, "retained");
+
+        // A fresh full layout uses the same row coordinates.
+        feed.layout_cache.replace(None);
+        let full = feed.lines(width);
+        for index in 0..tail.len() {
+            assert_eq!(tail[index].text, full[index].text);
+        }
+    }
+
+    #[test]
+    fn searches_and_fold_spans_reuse_complete_layout_segment_offsets() {
+        let mut feed = Feed::new();
+        feed.set_reasoning_display(ReasoningDisplay::Off);
+        feed.push_block(BlockStyle::Reasoning, "hidden reasoning");
+        feed.place_block_after_anchor(
+            "absent",
+            Block::foldable(
+                BlockStyle::ToolResult,
+                "summary",
+                "summary\nextra row",
+                false,
+            ),
+        );
+        feed.push_block(BlockStyle::System, "needle");
+        let width = 24;
+        assert_eq!(feed.lines(width).len(), 2);
+        let renders = feed.block_renders();
+        // The complete layout already owns every rendered row. The block
+        // caches are unnecessary for computing line coordinates.
+        for block in &feed.blocks {
+            block.render_cache.replace(None);
+        }
+        assert_eq!(feed.block_span(width, 0), Some((0, 0)));
+        assert_eq!(feed.fold_summary_lines(width), vec![0]);
+        assert_eq!(feed.block_containing_line(width, 0), Some((1, 0)));
+        assert_eq!(feed.search(width, "needle")[0].line, 1);
+        assert_eq!(feed.block_renders(), renders);
+
+        assert!(feed.expand_block(1));
+        assert_eq!(feed.block_span(width, 1), Some((0, 2)));
+        assert_eq!(feed.search(width, "needle")[0].line, 2);
     }
 
     #[test]

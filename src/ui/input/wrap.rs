@@ -5,16 +5,15 @@
 //! into the buffer, so the renderer (height, drawing, caret, clicks) and the
 //! editor (Up/Down) share one layout.
 
-use crate::ui::utils::{char_display_width, display_width};
+use crate::ui::utils::display_width;
 use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
 
-/// Display width of one input character. A tab kept in the buffer is drawn
-/// as `PASTE_TAB_WIDTH` spaces, so it occupies that many columns.
-fn cell_width(c: char) -> usize {
-    if c == '\t' {
+fn cluster_width(cluster: &str) -> usize {
+    if cluster == "\t" {
         super::PASTE_TAB_WIDTH
     } else {
-        char_display_width(c)
+        display_width(cluster)
     }
 }
 
@@ -163,13 +162,13 @@ fn wrap_line(line: &str, offset: usize, width: usize, rows: &mut Vec<VisualRow>)
     let mut row_width = 0;
     // Byte just after the last whitespace in the current row: a soft break.
     let mut break_after: Option<usize> = None;
-    let mut indices = line.char_indices().peekable();
-    while let Some((index, c)) = indices.next() {
-        let cw = cell_width(c);
-        if row_width + cw > width && c.is_whitespace() {
+    for (index, cluster) in line.grapheme_indices(true) {
+        let cells = cluster_width(cluster);
+        let whitespace = cluster.chars().all(char::is_whitespace);
+        if row_width + cells > width && whitespace {
             // Whitespace at the edge hangs off the row it ends, so the next
             // row starts with the following word instead of a lone space.
-            let end = index + c.len_utf8();
+            let end = index + cluster.len();
             rows.push(VisualRow {
                 start: offset + row_start,
                 end: offset + end,
@@ -179,7 +178,7 @@ fn wrap_line(line: &str, offset: usize, width: usize, rows: &mut Vec<VisualRow>)
             break_after = None;
             continue;
         }
-        if row_width + cw > width && index > row_start {
+        if row_width + cells > width && index > row_start {
             let end = break_after.filter(|&b| b > row_start).unwrap_or(index);
             rows.push(VisualRow {
                 start: offset + row_start,
@@ -189,9 +188,9 @@ fn wrap_line(line: &str, offset: usize, width: usize, rows: &mut Vec<VisualRow>)
             row_width = text_width(&line[row_start..index]);
             break_after = None;
         }
-        row_width += cw;
-        if c.is_whitespace() {
-            break_after = Some(indices.peek().map_or(line.len(), |&(next, _)| next));
+        row_width += cells;
+        if whitespace {
+            break_after = Some(index + cluster.len());
         }
     }
     rows.push(VisualRow {
@@ -219,23 +218,37 @@ pub fn cursor_position(buffer: &str, rows: &[VisualRow], cursor: usize) -> (usiz
     (row_index, text_width(&buffer[row.start..end]))
 }
 
-/// Byte offset in `row` at display column `column` (the nearest character
+/// Byte offset in `row` at display column `column` (the nearest grapheme
 /// boundary at or before it, never past the row's end).
 pub fn offset_at_column(buffer: &str, row: VisualRow, column: usize) -> usize {
     let mut width = 0;
-    for (index, c) in buffer[row.start..row.end].char_indices() {
-        let cw = cell_width(c);
-        if width + cw > column {
+    for (index, cluster) in buffer[row.start..row.end].grapheme_indices(true) {
+        width += cluster_width(cluster);
+        if width > column {
             return row.start + index;
         }
-        width += cw;
     }
     row.end
 }
 
+/// Longest prefix of an input row that can be drawn in `width` columns.
+pub(crate) fn visible_prefix(row: &str, width: usize) -> &str {
+    if text_width(row) <= width {
+        return row;
+    }
+    &row[..offset_at_column(
+        row,
+        VisualRow {
+            start: 0,
+            end: row.len(),
+        },
+        width,
+    )]
+}
+
 /// Byte offset at display column `column` of row `index`, kept inside that
 /// row: at a soft break the row's end is the next row's start, so the caret
-/// stops one character earlier to stay on the row it moved to.
+/// stops one grapheme earlier to stay on the row it moved to.
 pub fn offset_in_row(buffer: &str, rows: &[VisualRow], index: usize, column: usize) -> usize {
     let row = rows[index];
     let offset = offset_at_column(buffer, row, column);
@@ -314,6 +327,20 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_hit_testing_and_painting_keep_emoji_intact() {
+        let family = "👨‍👩‍👧";
+        let buffer = format!("x{family}y");
+        let rows = wrap_rows(&buffer, 3);
+        assert_eq!(texts(&buffer, &rows), [&buffer[..1 + family.len()], "y"]);
+        assert_eq!(offset_at_column(&buffer, rows[0], 2), 1);
+        assert_eq!(offset_in_row(&buffer, &rows, 0, 99), 1);
+        assert_eq!(cursor_position(&buffer, &rows, 1 + family.len()), (1, 0));
+        assert_eq!(visible_prefix(&buffer, 3), format!("x{family}"));
+        assert_eq!(visible_prefix(&buffer, 2), "x");
+        assert_eq!(texts(&buffer, &wrap_rows(&buffer, 2)), ["x", family, "y"]);
+    }
+
+    #[test]
     fn rewrapping_an_edit_equals_wrapping_the_whole_text() {
         // A small deterministic generator: no dependency, reproducible.
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -323,7 +350,19 @@ mod tests {
             state ^= state << 17;
             (state % bound as u64) as usize
         };
-        let alphabet = ["a", "bc", " ", "  ", "\n", "日", "é", "word", "xyzxyz"];
+        let alphabet = [
+            "a",
+            "bc",
+            " ",
+            "  ",
+            "\n",
+            "日",
+            "é",
+            "👨‍👩‍👧",
+            "e\u{301}",
+            "word",
+            "xyzxyz",
+        ];
         for width in [1, 2, 5, 8, 20] {
             let mut text = String::new();
             for _ in 0..30 {

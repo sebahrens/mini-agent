@@ -213,24 +213,28 @@ pub(crate) fn reserved_command(name: &str) -> bool {
 /// boundary, then any other substring.
 #[cfg(test)]
 pub(crate) fn match_rank(name: &str, query_lower: &str) -> Option<u8> {
-    match_rank_lower(&name.to_lowercase(), query_lower)
+    match_rank_lower(
+        without_command_slash(&name.to_lowercase()),
+        without_command_slash(query_lower),
+    )
 }
 
-/// [`match_rank`] for an already-lowercased name.
-fn match_rank_lower(name_lower: &str, query_lower: &str) -> Option<u8> {
-    let bare = name_lower.strip_prefix('/').unwrap_or(name_lower);
-    let query = query_lower.strip_prefix('/').unwrap_or(query_lower);
+fn without_command_slash(text: &str) -> &str {
+    text.strip_prefix('/').unwrap_or(text)
+}
+
+fn match_rank_lower(text: &str, query: &str) -> Option<u8> {
     if query.is_empty() {
         return Some(0);
     }
-    if bare == query {
+    if text == query {
         return Some(0);
     }
-    if bare.starts_with(query) {
+    if text.starts_with(query) {
         return Some(1);
     }
-    let position = bare.find(query)?;
-    let at_boundary = bare[..position]
+    let position = text.find(query)?;
+    let at_boundary = text[..position]
         .chars()
         .next_back()
         .is_some_and(|previous| matches!(previous, '-' | '_' | '.' | ' ' | ':' | '/'));
@@ -486,34 +490,35 @@ impl ListPicker {
     }
 
     fn filter(&mut self) {
+        const MAX_MATCHES: usize = 50;
         let query_lower = self.query.to_lowercase();
-        if query_lower
-            .strip_prefix('/')
-            .unwrap_or(&query_lower)
-            .is_empty()
-        {
-            // Every name ranks 0: the caller's order is the answer.
-            self.match_indices = (0..self.items_lower.len()).take(50).collect();
+        let command_names = self.haystacks_lower.is_empty();
+        let query = if command_names {
+            without_command_slash(&query_lower)
         } else {
-            let names: Vec<&str> = if self.haystacks_lower.is_empty() {
-                self.items_lower.iter().map(|name| &**name).collect()
-            } else {
-                self.haystacks_lower.iter().map(String::as_str).collect()
-            };
-            let mut ranked: Vec<(u8, usize)> = names
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, name)| {
-                    match_rank_lower(name, &query_lower).map(|rank| (rank, index))
+            &query_lower
+        };
+        if query.is_empty() {
+            // Every name ranks 0: the caller's order is the answer.
+            self.match_indices = (0..self.items_lower.len()).take(MAX_MATCHES).collect();
+        } else {
+            let mut ranked: Vec<(u8, usize)> = (0..self.items_lower.len())
+                .filter_map(|index| {
+                    let text = if command_names {
+                        without_command_slash(&self.items_lower[index])
+                    } else {
+                        &self.haystacks_lower[index]
+                    };
+                    match_rank_lower(text, query).map(|rank| (rank, index))
                 })
                 .collect();
-            // Stable on the caller's order: for commands that order is alphabetical.
+            if ranked.len() > MAX_MATCHES {
+                ranked.select_nth_unstable(MAX_MATCHES);
+                ranked.truncate(MAX_MATCHES);
+            }
+            // The index breaks ties in the caller's order.
             ranked.sort_unstable();
-            self.match_indices = ranked
-                .into_iter()
-                .take(50)
-                .map(|(_, index)| index)
-                .collect();
+            self.match_indices = ranked.into_iter().map(|(_, index)| index).collect();
         }
         self.selected = if self.query.is_empty() {
             self.current

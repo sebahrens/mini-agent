@@ -18,6 +18,7 @@ use crate::ui::pickers::rewind::{RewindOutcome, RewindPicker};
 use crate::ui::terminal::TerminalGuard;
 use compact_str::CompactString;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(not(windows))]
 const MAX_EDITOR_BYTES: u64 = 4 * 1024 * 1024;
@@ -1970,12 +1971,11 @@ impl InputEditor {
         }
         let (line, col) = cursor_to_line_col(&self.buffer, self.cursor);
         if line > 0 {
-            let line_len =
-                line_end(&self.buffer, self.cursor) - line_start(&self.buffer, self.cursor);
+            let at_end = self.cursor == line_end(&self.buffer, self.cursor);
             let target = line_col_to_cursor(
                 &self.buffer,
                 line - 1,
-                if col >= line_len { usize::MAX } else { col },
+                if at_end { usize::MAX } else { col },
             );
             self.cursor = target;
             None
@@ -1993,12 +1993,11 @@ impl InputEditor {
         let (line, col) = cursor_to_line_col(&self.buffer, self.cursor);
         let total = count_lines(&self.buffer);
         if line + 1 < total {
-            let line_len =
-                line_end(&self.buffer, self.cursor) - line_start(&self.buffer, self.cursor);
+            let at_end = self.cursor == line_end(&self.buffer, self.cursor);
             let target = line_col_to_cursor(
                 &self.buffer,
                 line + 1,
-                if col >= line_len { usize::MAX } else { col },
+                if at_end { usize::MAX } else { col },
             );
             self.cursor = target;
             None
@@ -2042,53 +2041,20 @@ impl InputEditor {
     }
 
     fn prev_word_start(&self) -> usize {
-        if self.cursor == 0 {
-            return 0;
-        }
-        let pairs: Vec<(usize, char)> = self.buffer.char_indices().collect();
-        if pairs.is_empty() {
-            return 0;
-        }
-        let char_idx = pairs
-            .iter()
-            .position(|&(bi, _)| bi >= self.cursor)
-            .unwrap_or(pairs.len());
-        let mut pos = char_idx;
-        while pos > 0 && pairs[pos - 1].1.is_whitespace() {
-            pos -= 1;
-        }
-        while pos > 0 && !pairs[pos - 1].1.is_whitespace() {
-            pos -= 1;
-        }
-        if pos < pairs.len() {
-            pairs[pos].0
-        } else {
-            self.buffer.len()
-        }
+        self.buffer[..self.cursor]
+            .grapheme_indices(true)
+            .rev()
+            .skip_while(|(_, cluster)| cluster.starts_with(char::is_whitespace))
+            .find(|(_, cluster)| cluster.starts_with(char::is_whitespace))
+            .map_or(0, |(offset, cluster)| offset + cluster.len())
     }
 
     fn next_word_end(&self) -> usize {
-        let pairs: Vec<(usize, char)> = self.buffer.char_indices().collect();
-        let len = pairs.len();
-        if len == 0 {
-            return 0;
-        }
-        let char_idx = pairs
-            .iter()
-            .position(|&(bi, _)| bi >= self.cursor)
-            .unwrap_or(len);
-        let mut pos = char_idx;
-        while pos < len && pairs[pos].1.is_whitespace() {
-            pos += 1;
-        }
-        while pos < len && !pairs[pos].1.is_whitespace() {
-            pos += 1;
-        }
-        if pos < len {
-            pairs[pos].0
-        } else {
-            self.buffer.len()
-        }
+        self.buffer[self.cursor..]
+            .grapheme_indices(true)
+            .skip_while(|(_, cluster)| cluster.starts_with(char::is_whitespace))
+            .find(|(_, cluster)| cluster.starts_with(char::is_whitespace))
+            .map_or(self.buffer.len(), |(offset, _)| self.cursor + offset)
     }
 
     fn delete_prev_word(&mut self) -> CompactString {

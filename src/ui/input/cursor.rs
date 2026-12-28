@@ -55,38 +55,24 @@ pub fn next_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 pub fn cursor_to_line_col(buffer: &str, cursor: usize) -> (usize, usize) {
-    let mut line = 0usize;
-    let mut col = 0usize;
-    for (i, ch) in buffer.char_indices() {
-        if i >= cursor {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 0;
-        } else {
-            col += 1;
-        }
-    }
+    let prefix = &buffer[..floor_char_boundary(buffer, cursor)];
+    let start = line_start(prefix, prefix.len());
+    let line = count_lines(&prefix[..start]) - 1;
+    let col = prefix[start..].graphemes(true).count();
     (line, col)
 }
 
 pub fn line_col_to_cursor(buffer: &str, target_line: usize, target_col: usize) -> usize {
-    let mut line = 0usize;
-    let mut col = 0usize;
-    for (i, ch) in buffer.char_indices() {
-        if line == target_line && col == target_col {
-            return i;
+    let mut start = 0;
+    for (index, line) in buffer.split('\n').enumerate() {
+        if index == target_line {
+            return start
+                + line
+                    .grapheme_indices(true)
+                    .nth(target_col)
+                    .map_or(line.len(), |(offset, _)| offset);
         }
-        if ch == '\n' {
-            if line == target_line {
-                return i;
-            }
-            line += 1;
-            col = 0;
-        } else {
-            col += 1;
-        }
+        start += line.len() + 1;
     }
     buffer.len()
 }
@@ -96,8 +82,9 @@ pub fn count_lines(buffer: &str) -> usize {
 }
 
 pub fn line_start(buffer: &str, cursor: usize) -> usize {
-    let (line, _) = cursor_to_line_col(buffer, cursor);
-    line_col_to_cursor(buffer, line, 0)
+    buffer[..floor_char_boundary(buffer, cursor)]
+        .rfind('\n')
+        .map_or(0, |index| index + 1)
 }
 
 pub fn line_end(buffer: &str, cursor: usize) -> usize {

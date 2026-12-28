@@ -252,4 +252,38 @@ mod tests {
         ));
         assert_eq!(buffer.as_str(), long_b);
     }
+
+    #[test]
+    fn history_search_matches_a_leading_slash_literally() {
+        let long = format!("{} /src", "prefix ".repeat(60));
+        let (items, _, haystacks) = history_items(&["explain src", "open /docs", long.as_str()]);
+        let mut picker = ListPicker::new();
+        picker.set_items_with_haystacks(items, haystacks);
+        picker.activate();
+
+        picker.char_input('/');
+        assert_eq!(picker.len(), 2);
+        for c in "src".chars() {
+            picker.char_input(c);
+        }
+        assert_eq!(picker.len(), 1);
+        assert!(picker.display_rows()[0].contains("/src"));
+    }
+
+    #[test]
+    fn history_search_keeps_the_best_50_matches_with_newest_ties_first() {
+        let mut history = vec!["needle".to_owned(), "needle starts here".to_owned()];
+        history.extend((0..100).map(|index| format!("a needle {index}")));
+        let (items, _, haystacks) = history_items(&history);
+        let mut picker = ListPicker::new();
+        picker.set_items_with_haystacks(items, haystacks);
+        picker.activate();
+        for c in "needle".chars() {
+            picker.char_input(c);
+        }
+
+        let mut expected = vec!["needle".to_owned(), "needle starts here".to_owned()];
+        expected.extend((52..100).rev().map(|index| format!("a needle {index}")));
+        assert_eq!(picker.match_names(), expected);
+    }
 }

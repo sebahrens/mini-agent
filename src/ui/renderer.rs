@@ -3613,9 +3613,9 @@ impl Renderer {
             }
 
             // A hanging space at a wrap point may overrun by one column;
-            // `display_prefix` keeps the row inside the text area.
+            // Clip the row to the text area at a grapheme boundary.
             let row_text = crate::ui::input::wrap::expand_tabs(&input_line[row.start..row.end]);
-            let display = crate::ui::utils::display_prefix(&row_text, visible_width);
+            let display = crate::ui::input::wrap::visible_prefix(&row_text, visible_width);
             write!(stdout, "{}", display)?;
             write!(stdout, "{}", Clear(ClearType::UntilNewLine))?;
             write!(stdout, "{}", ResetColor)?;
