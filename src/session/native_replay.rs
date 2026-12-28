@@ -1356,6 +1356,20 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn actionable_size_pressure_encodes_retained_native_history_once() {
+        let mut session = crate::session::Session::new("anthropic", "model", 10_000, "");
+        session.native_history = Some(plain_history());
+        SERIALIZED_BYTES.with(|bytes| bytes.set(0));
+        session.bytes_after_last_compaction = Some(session.approx_persisted_bytes());
+        let encoded_once = SERIALIZED_BYTES.with(|bytes| bytes.replace(0));
+        assert!(encoded_once > 0);
+
+        // A small threshold forces the post-compaction floor comparison.
+        assert!(!session.actionable_size_pressure(Some(0.000001)));
+        assert_eq!(SERIALIZED_BYTES.with(|bytes| bytes.get()), encoded_once);
+    }
+
     /// mini-agent-sskdu.244: `/compact undo` refuses under a native history.
     #[test]
     fn compaction_undo_refuses_a_session_with_a_native_history() {

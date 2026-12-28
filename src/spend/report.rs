@@ -90,7 +90,7 @@ pub(crate) async fn cost_lines(session: &Session, ledger: Ledger) -> anyhow::Res
     if let Some(tier) = crate::pricing::LongContextPrices::for_model(
         &session.provider,
         &session.model,
-        session.known_input_output_prices().map(|(input, _)| input),
+        session.known_input_output_prices(),
     ) {
         lines.push(long_context_label(&tier));
     }

@@ -2409,7 +2409,7 @@ impl Session {
         match crate::pricing::LongContextPrices::for_model(
             &self.provider,
             &self.model,
-            self.known_input_output_prices().map(|(input, _)| input),
+            self.known_input_output_prices(),
         ) {
             Some(tier) if tier.applies(anthropic_native, usage) => {
                 tier.reprice(self.input_token_cost, cache)
@@ -2694,12 +2694,16 @@ impl Session {
         }
         self.calibrated_tokens = input_tokens.saturating_add(output_tokens);
         self.calibrated_msg_count = self.messages.len();
+        if cleared_tool_results == 0 {
+            self.calibrated_tool_results_cleared = 0;
+            return;
+        }
         let (_, first_live) = self.compacted_context();
-        let live_results = self.messages[first_live..]
+        self.calibrated_tool_results_cleared = self.messages[first_live..]
             .iter()
             .filter(|message| message.role == MessageRole::ToolResult)
+            .take(cleared_tool_results)
             .count();
-        self.calibrated_tool_results_cleared = cleared_tool_results.min(live_results);
     }
 
     /// Anchor the context estimate on a finished turn's reported usage when
@@ -3079,6 +3083,14 @@ impl Session {
         let (_, first_live) = self.compacted_context();
         let current_clear = self.live_tool_result_clear_count(first_live, keep_recent);
         let anchor = self.calibrated_msg_count.min(self.messages.len());
+        if calibrated_tokens != 0 && current_clear == 0 && self.calibrated_tool_results_cleared == 0
+        {
+            return self.messages[anchor..]
+                .iter()
+                .fold(calibrated_tokens, |total, message| {
+                    total.saturating_add(message.estimated_tokens)
+                });
+        }
         let mut effective = if calibrated_tokens == 0 {
             self.overhead_tokens
                 .saturating_add(self.compacted_image_token_estimate())
@@ -3090,26 +3102,26 @@ impl Session {
         for (index, message) in self.messages.iter().enumerate() {
             let is_live_result = index >= first_live && message.role == MessageRole::ToolResult;
             let current_pruned = is_live_result && result_ordinal < current_clear;
-            let old_pruned = is_live_result
-                && result_ordinal < self.calibrated_tool_results_cleared
-                && index < anchor;
-            let replacement_tokens =
-                (current_pruned || old_pruned).then(|| projected_tool_result_tokens(message));
-            let current_tokens = if current_pruned {
-                replacement_tokens.unwrap_or(message.estimated_tokens)
-            } else {
-                message.estimated_tokens
-            };
-
             if calibrated_tokens == 0 || index >= anchor {
-                effective = effective.saturating_add(current_tokens);
-            } else if old_pruned != current_pruned {
-                let old_tokens = if old_pruned {
-                    replacement_tokens.unwrap_or(message.estimated_tokens)
+                let current_tokens = if current_pruned {
+                    projected_tool_result_tokens(message)
                 } else {
                     message.estimated_tokens
                 };
-                effective = apply_token_estimate_delta(effective, old_tokens, current_tokens);
+                effective = effective.saturating_add(current_tokens);
+            } else {
+                let old_pruned =
+                    is_live_result && result_ordinal < self.calibrated_tool_results_cleared;
+                if old_pruned != current_pruned {
+                    let replacement = projected_tool_result_tokens(message);
+                    let original = message.estimated_tokens;
+                    let (old, new) = if current_pruned {
+                        (original, replacement)
+                    } else {
+                        (replacement, original)
+                    };
+                    effective = apply_token_estimate_delta(effective, old, new);
+                }
             }
 
             if is_live_result {
@@ -3183,6 +3195,7 @@ impl Session {
 
     /// Whether the encoded session passed `fraction` of the persisted-session
     /// byte ceiling, the point where compaction must run before saves stop.
+    #[cfg(test)]
     pub(crate) fn size_pressure(&self, fraction: Option<f64>) -> bool {
         fraction.is_some_and(|fraction| {
             self.approx_persisted_bytes() as f64 > storage::MAX_SESSION_BYTES as f64 * fraction
@@ -3204,16 +3217,18 @@ impl Session {
     /// a session pinned over the threshold by retained pixels does not pay for
     /// a futile summarizer request each turn (mini-agent-stgyu).
     pub(crate) fn actionable_size_pressure(&self, fraction: Option<f64>) -> bool {
-        self.size_pressure(fraction)
-            && fraction.is_some_and(|fraction| {
-                self.bytes_after_last_compaction.is_none_or(|floor| {
-                    // The suppression ends once the session has grown
-                    // materially past what the futile compaction left, so a
-                    // later tool-heavy turn still gets mid-turn relief.
-                    floor as f64 <= storage::MAX_SESSION_BYTES as f64 * fraction
-                        || self.approx_persisted_bytes()
-                            > floor.saturating_add(storage::MID_TURN_REARM_GROWTH_BYTES)
-                })
+        let Some(fraction) = fraction else {
+            return false;
+        };
+        let threshold = storage::MAX_SESSION_BYTES as f64 * fraction;
+        let bytes = self.approx_persisted_bytes();
+        bytes as f64 > threshold
+            && self.bytes_after_last_compaction.is_none_or(|floor| {
+                // The suppression ends once the session has grown
+                // materially past what the futile compaction left, so a
+                // later tool-heavy turn still gets mid-turn relief.
+                floor as f64 <= threshold
+                    || bytes > floor.saturating_add(storage::MID_TURN_REARM_GROWTH_BYTES)
             })
     }
 
@@ -3240,8 +3255,11 @@ impl Session {
     }
 
     fn live_tool_result_clear_count(&self, first_live: usize, keep_recent: usize) -> usize {
-        self.messages[first_live..]
-            .iter()
+        let live = &self.messages[first_live..];
+        if keep_recent >= live.len() {
+            return 0;
+        }
+        live.iter()
             .filter(|message| message.role == MessageRole::ToolResult)
             .count()
             .saturating_sub(keep_recent)
@@ -4006,8 +4024,15 @@ fn projected_cleared_tool_result(message: &SessionMessage) -> (String, String) {
 }
 
 fn projected_tool_result_tokens(message: &SessionMessage) -> u64 {
+    #[cfg(test)]
+    PROJECTED_TOOL_RESULT_ESTIMATES.with(|count| count.set(count.get() + 1));
     let (content, _) = projected_cleared_tool_result(message);
     Session::estimate_tokens(&content)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROJECTED_TOOL_RESULT_ESTIMATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn apply_token_estimate_delta(value: u64, old: u64, new: u64) -> u64 {
@@ -4506,14 +4531,30 @@ mod preflight_tests {
 
         let cleared = session.tool_results_cleared_for_retention(1);
         session.set_calibration_with_cleared_tool_results(1_000, 50, cleared);
+        PROJECTED_TOOL_RESULT_ESTIMATES.with(|count| count.set(0));
         assert_eq!(
             session.effective_context_tokens_after_tool_result_pruning(1),
             1_050,
             "the provider snapshot already includes the same cleared results"
         );
+        assert_eq!(PROJECTED_TOOL_RESULT_ESTIMATES.with(|count| count.get()), 0);
         assert!(
             session.effective_context_tokens_after_tool_result_pruning(0) < 1_050,
             "clearing the formerly retained result should reduce the calibrated snapshot"
+        );
+        assert_eq!(PROJECTED_TOOL_RESULT_ESTIMATES.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn calibrated_unpruned_context_counts_only_the_uncalibrated_suffix() {
+        let mut session = Session::new("openai", "model", 10_000, "");
+        session.add_message(MessageRole::User, "old prompt");
+        session.set_calibration(1_000, 50);
+        session.add_message(MessageRole::User, "new prompt");
+        let new_tokens = session.messages.last().unwrap().estimated_tokens;
+        assert_eq!(
+            session.effective_context_tokens_after_tool_result_pruning(usize::MAX),
+            1_050 + new_tokens
         );
     }
 

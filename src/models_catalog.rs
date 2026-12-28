@@ -78,12 +78,23 @@ pub(crate) enum CatalogSource {
 
 struct Catalog {
     entries: HashMap<String, Vec<ModelEntry>>,
+    entries_by_id: HashMap<String, Vec<usize>>,
     #[cfg_attr(not(feature = "multimodal"), allow(dead_code))]
     image_input: HashMap<String, HashMap<String, bool>>,
     max_output: HashMap<String, HashMap<String, u32>>,
     long_context: HashMap<String, HashMap<String, crate::pricing::LongContextPrices>>,
     source: CatalogSource,
     generated_at: Option<jiff::Timestamp>,
+}
+
+impl Catalog {
+    fn find_entry(&self, provider: &str, id: &str) -> Option<(&str, &ModelEntry)> {
+        let (provider, entries) = self.entries.get_key_value(provider)?;
+        let sorted = &self.entries_by_id[provider];
+        let position = sorted.partition_point(|&index| entries[index].id.as_str() < id);
+        let entry = &entries[*sorted.get(position)?];
+        (entry.id == id).then_some((provider.as_str(), entry))
+    }
 }
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     // Tests never read a developer's real cache directory.
@@ -122,14 +133,31 @@ pub(crate) fn cache_path() -> Option<std::path::PathBuf> {
 
 /// Read and validate an overlay file; any failure keeps the embedded data.
 fn read_overlay(path: &std::path::Path) -> Option<CatalogOverlay> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
             tracing::warn!("model catalog cache unreadable; using the embedded snapshot: {error}");
             return None;
         }
     };
+    if file
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() > MAX_CATALOG_BYTES as u64)
+    {
+        tracing::warn!("model catalog cache is too large; using the embedded snapshot");
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file
+        .take(MAX_CATALOG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        tracing::warn!("model catalog cache unreadable; using the embedded snapshot: {error}");
+        return None;
+    }
     if bytes.len() > MAX_CATALOG_BYTES {
         tracing::warn!("model catalog cache is too large; using the embedded snapshot");
         return None;
@@ -184,8 +212,17 @@ fn load_catalog(
         }
     }
     let (entries, image_input, max_output, long_context) = build_parts(raw);
+    let entries_by_id = entries
+        .iter()
+        .map(|(provider, models)| {
+            let mut indices: Vec<_> = (0..models.len()).collect();
+            indices.sort_by(|&a, &b| models[a].id.cmp(&models[b].id));
+            (provider.clone(), indices)
+        })
+        .collect();
     Catalog {
         entries,
+        entries_by_id,
         image_input,
         max_output,
         long_context,
@@ -289,12 +326,7 @@ pub(crate) fn inherited_catalog_entry(provider: &str, model: &str) -> Option<&'s
     } else {
         return None;
     };
-    if CATALOG
-        .entries
-        .get("anthropic")?
-        .iter()
-        .any(|entry| entry.id == native)
-    {
+    if CATALOG.find_entry("anthropic", &native).is_some() {
         return None;
     }
     nearest_claude_entry(&native)
@@ -362,7 +394,10 @@ fn bedrock_catalog_slug(id: &str) -> Option<String> {
 
 /// The catalog key for `provider/model`: the exact entry, or for Bedrock and
 /// Vertex the native Anthropic id (with or without its date suffix).
-fn catalog_key(provider: &str, model: &str) -> Option<(&'static str, String)> {
+fn resolve_catalog_entry(
+    provider: &str,
+    model: &str,
+) -> Option<(&'static str, &'static ModelEntry)> {
     // Gemini on Vertex and non-Claude ids on Bedrock / Vertex resolve to
     // their own catalog entries (mini-agent-nvnkx.44): a Vertex Gemini id is a
     // Gemini entry, and any other exact id is looked up across providers.
@@ -377,78 +412,59 @@ fn catalog_key(provider: &str, model: &str) -> Option<(&'static str, String)> {
         // OpenRouter slug of the same model when the catalog lists it.
         if !provider.starts_with("vertex")
             && let Some(slug) = bedrock_catalog_slug(bare)
-            && let Some((key, entries)) = CATALOG.entries.get_key_value("openrouter")
-            && entries.iter().any(|entry| entry.id == slug)
+            && let Some(entry) = CATALOG.find_entry("openrouter", &slug)
         {
-            return Some((key.as_str(), slug));
+            return Some(entry);
         }
         let wanted = if provider.starts_with("vertex") {
             ["gemini", "openrouter", "openai"]
         } else {
             ["openrouter", "openai", "gemini"]
         };
-        return wanted.iter().find_map(|key| {
-            let (key, entries) = CATALOG.entries.get_key_value(*key)?;
-            entries
-                .iter()
-                .any(|entry| entry.id == bare)
-                .then(|| (key.as_str(), bare.to_string()))
-        });
+        return wanted.iter().find_map(|key| CATALOG.find_entry(key, bare));
     }
-    let (provider_key, _) = CATALOG.entries.get_key_value(provider).unzip();
-    if let Some(provider_key) = provider_key
-        && CATALOG.entries[provider_key]
-            .iter()
-            .any(|entry| entry.id == model)
-    {
-        return Some((provider_key.as_str(), model.to_string()));
+    if let Some(entry) = CATALOG.find_entry(provider, model) {
+        return Some(entry);
     }
     if provider != "anthropic" && !claude_route(provider) {
         return None;
     }
     let native = native_claude_id(model);
-    let anthropic = CATALOG.entries.get("anthropic")?;
     let undated = native
         .rsplit_once('-')
         .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
-        .map(|(base, _)| base.to_string());
-    [Some(native.clone()), undated]
+        .map(|(base, _)| base);
+    [Some(native.as_str()), undated]
         .into_iter()
         .flatten()
-        .find(|id| anthropic.iter().any(|entry| &entry.id == id))
-        .or_else(|| nearest_claude_entry(&native).map(str::to_string))
-        .map(|id| ("anthropic", id))
+        .find_map(|id| CATALOG.find_entry("anthropic", id))
+        .or_else(|| CATALOG.find_entry("anthropic", nearest_claude_entry(&native)?))
 }
 
 /// The catalog entry for `provider/model`, including Bedrock/Vertex Claude
 /// ids mapped to their native Anthropic entry.
 pub(crate) fn catalog_entry(provider: &str, model: &str) -> Option<&'static ModelEntry> {
-    let (provider, model) = catalog_key(provider, model)?;
-    CATALOG
-        .entries
-        .get(provider)?
-        .iter()
-        .find(|entry| entry.id == model)
+    resolve_catalog_entry(provider, model).map(|(_, entry)| entry)
 }
 
-/// The long-context (prompt-size) premium tier for `provider/model`, or
-/// `None` when the catalog lists none.
+/// The model and its long-context (prompt-size) premium tier when listed.
 pub(crate) fn model_long_context(
     provider: &str,
     model: &str,
-) -> Option<crate::pricing::LongContextPrices> {
-    let (provider, model) = catalog_key(provider, model)?;
-    CATALOG.long_context.get(provider)?.get(&model).copied()
+) -> Option<(&'static ModelEntry, crate::pricing::LongContextPrices)> {
+    let (provider, entry) = resolve_catalog_entry(provider, model)?;
+    let tier = CATALOG.long_context.get(provider)?.get(&entry.id)?;
+    Some((entry, *tier))
 }
 
 /// The provider's maximum output tokens per response for `provider/model`,
 /// or `None` when the catalog does not list it.
 pub(crate) fn model_max_output(provider: &str, model: &str) -> Option<u64> {
-    let (provider, model) = catalog_key(provider, model)?;
+    let (provider, entry) = resolve_catalog_entry(provider, model)?;
     CATALOG
         .max_output
         .get(provider)?
-        .get(&model)
+        .get(&entry.id)
         .map(|&tokens| u64::from(tokens))
 }
 
@@ -474,8 +490,8 @@ pub(crate) fn catalog_provider_names() -> Vec<&'static str> {
 /// Unknown gateways remain unknown; this lookup does not guess from model names.
 #[cfg(feature = "multimodal")]
 pub(crate) fn model_image_input(provider: &str, model: &str) -> Option<bool> {
-    let listed = catalog_key(provider, model)
-        .and_then(|(provider, model)| CATALOG.image_input.get(provider)?.get(&model).copied());
+    let listed = resolve_catalog_entry(provider, model)
+        .and_then(|(provider, entry)| CATALOG.image_input.get(provider)?.get(&entry.id).copied());
     listed.or_else(|| retired_text_only(provider, model).then_some(false))
 }
 
@@ -854,6 +870,42 @@ mod tests {
     const NOW: jiff::Timestamp = jiff::Timestamp::constant(1_797_292_800, 0); // 2026-12-15
 
     const EMBEDDED: &str = r#"{"anthropic":[{"id":"claude-old","name":"Old","context":1000}],"openai":[{"id":"gpt-x","name":"X","context":2000}]}"#;
+
+    #[test]
+    fn catalog_index_preserves_listing_order_and_the_first_match() {
+        let catalog = super::load_catalog(
+            r#"{"openai":[{"id":"z","name":"Z"},{"id":"a","name":"First"},{"id":"a","name":"Second"}]}"#,
+            "2026-11-01T00:00:00Z",
+            None,
+            NOW,
+        );
+        let entries = &catalog.entries["openai"];
+        assert_eq!(entries[0].id, "z");
+        assert_eq!(entries[1].display, "First");
+        assert_eq!(entries[2].display, "Second");
+        assert!(std::ptr::eq(
+            catalog.find_entry("openai", "a").unwrap().1,
+            &entries[1]
+        ));
+        assert!(catalog.find_entry("openai", "b").is_none());
+    }
+
+    #[test]
+    fn oversized_catalog_overlay_keeps_the_embedded_data() {
+        let root = crate::tests::OwnedTestDirectory::new("oversized-catalog-overlay");
+        let path = root.path().join("models-catalog.json");
+        std::fs::write(&path, overlay_json("2026-12-01T00:00:00Z")).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(super::MAX_CATALOG_BYTES as u64 + 1)
+            .unwrap();
+        let catalog = super::load_catalog(EMBEDDED, "2026-11-01T00:00:00Z", Some(&path), NOW);
+        assert_eq!(catalog.source, super::CatalogSource::Embedded);
+        assert!(catalog.find_entry("anthropic", "claude-old").is_some());
+        assert!(catalog.find_entry("anthropic", "claude-new-9").is_none());
+    }
 
     #[test]
     fn newer_cache_overlay_replaces_listed_providers() {

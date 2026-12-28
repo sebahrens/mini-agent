@@ -215,7 +215,7 @@ impl Run {
             long_context: crate::pricing::LongContextPrices::for_model(
                 &session.provider,
                 &session.model,
-                session.known_input_output_prices().map(|(input, _)| input),
+                session.known_input_output_prices(),
             ),
             kind,
             setup_error: initialization_error.or(setup_error),
@@ -303,7 +303,7 @@ impl Run {
             long_context: crate::pricing::LongContextPrices::for_model(
                 provider,
                 model,
-                prices.input,
+                prices.input.zip(prices.output),
             ),
             kind,
             cache_ttl: cfg.cache_ttl.unwrap_or_default(),
@@ -383,11 +383,7 @@ impl Run {
             provider: provider.into(),
             credential_env: credential_env_for(cfg, provider),
             model: model.into(),
-            long_context: crate::pricing::LongContextPrices::for_model(
-                provider,
-                model,
-                prices.map(|(input, _)| input),
-            ),
+            long_context: crate::pricing::LongContextPrices::for_model(provider, model, prices),
             prices: PriceSnapshot::capture(prices, cache, cfg.is_anthropic_native(provider))
                 .with_cache_policy(cfg, model),
             kind,

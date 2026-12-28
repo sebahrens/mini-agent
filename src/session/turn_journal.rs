@@ -26,6 +26,42 @@ use crate::session::{MessageRole, Session, SessionMessage};
 const SYNC_INTERVAL: Duration = Duration::from_millis(750);
 const VERSION: u32 = 1;
 
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JournalRecord<'a> {
+    Message { message: &'a SessionMessage },
+    Checkpoints { delta: serde_json::Value },
+}
+
+struct JournalBatch {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl JournalBatch {
+    fn push(&mut self, record: JournalRecord<'_>) -> anyhow::Result<()> {
+        serde_json::to_writer(&mut *self, &record)?;
+        self.write_all(b"\n")?;
+        Ok(())
+    }
+}
+
+impl Write for JournalBatch {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other(
+                "the turn journal reached the session size limit",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct State {
     /// Messages of the session already journaled (a prefix length).
     written: usize,
@@ -118,31 +154,27 @@ fn append_locked(
         session.messages.len() >= state.written,
         "the transcript was rewritten during the turn"
     );
-    let mut lines = String::new();
+    let mut batch = JournalBatch {
+        bytes: Vec::new(),
+        limit: crate::session::storage::MAX_SESSION_BYTES.saturating_sub(state.bytes),
+    };
     for message in &session.messages[state.written..] {
-        let record = serde_json::json!({"kind": "message", "message": message});
-        lines.push_str(&record.to_string());
-        lines.push('\n');
+        batch.push(JournalRecord::Message { message })?;
     }
     let revision = session.file_checkpoints.revision();
     if revision != state.revision {
         let delta = session.file_checkpoints.journal_delta(base_len);
-        lines.push_str(&serde_json::json!({"kind": "checkpoints", "delta": delta}).to_string());
-        lines.push('\n');
+        batch.push(JournalRecord::Checkpoints { delta })?;
     }
-    if lines.is_empty() {
+    if batch.bytes.is_empty() {
         return Ok(());
     }
-    anyhow::ensure!(
-        state.bytes + lines.len() <= crate::session::storage::MAX_SESSION_BYTES,
-        "the turn journal reached the session size limit"
-    );
     let file = state
         .file
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("journal file closed"))?;
-    file.write_all(lines.as_bytes())?;
-    state.bytes += lines.len();
+    file.write_all(&batch.bytes)?;
+    state.bytes += batch.bytes.len();
     state.written = session.messages.len();
     state.revision = revision;
     if state.last_sync.elapsed() >= SYNC_INTERVAL {
@@ -291,6 +323,37 @@ mod tests {
                 Some(root.path().join("cache").into_os_string()),
             ),
         ])
+    }
+
+    #[test]
+    fn journal_batch_keeps_wire_shape_and_counts_newlines_in_the_limit() {
+        let mut session = Session::new("openrouter", "m", 128_000, "");
+        session.add_message(
+            MessageRole::User,
+            "prompt with \"quotes\"\nand multiple lines",
+        );
+        let message = &session.messages[0];
+        let expected = serde_json::json!({"kind": "message", "message": message});
+        let limit = expected.to_string().len() + 1;
+
+        let mut batch = JournalBatch {
+            bytes: Vec::new(),
+            limit,
+        };
+        batch.push(JournalRecord::Message { message }).unwrap();
+        assert_eq!(batch.bytes.len(), limit);
+        assert_eq!(batch.bytes.last(), Some(&b'\n'));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&batch.bytes).unwrap(),
+            expected
+        );
+
+        let mut batch = JournalBatch {
+            bytes: Vec::new(),
+            limit: limit - 1,
+        };
+        assert!(batch.push(JournalRecord::Message { message }).is_err());
+        assert_eq!(batch.bytes.len(), limit - 1);
     }
 
     #[test]

@@ -1005,7 +1005,7 @@
       "id": "gemini-4-argon",
       "name": "Gemini 4 Argon",
       "context": 1048576,
-      "max_output": 32768,
+      "max_output": 65536,
       "image_input": true,
       "input_price": 4,
       "output_price": 20,
@@ -1016,7 +1016,7 @@
       "id": "gemini-4-carbon",
       "name": "Gemini 4 Carbon",
       "context": 1048576,
-      "max_output": 32768,
+      "max_output": 65536,
       "image_input": true,
       "input_price": 4,
       "output_price": 20,
@@ -1273,6 +1273,13 @@
       "image_input": false
     },
     {
+      "id": "deepseek/deepseek-v3.2:tee",
+      "name": "DeepSeek V3.2 (TEE)",
+      "context": 163840,
+      "max_output": 65536,
+      "image_input": false
+    },
+    {
       "id": "deepseek/deepseek-v4-flash",
       "name": "DeepSeek V4 Flash",
       "context": 1048576,
@@ -1332,14 +1339,14 @@
       "id": "deepseek/deepseek-v4.1-flash-1214",
       "name": "DeepSeek V4.1 Flash 1214",
       "context": 1048576,
-      "max_output": 393216,
+      "max_output": 384000,
       "image_input": true
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1214:tee",
       "name": "DeepSeek V4.1 Flash 1214 (TEE)",
       "context": 1048576,
-      "max_output": 393216,
+      "max_output": 65536,
       "image_input": true
     },
     {
@@ -1556,7 +1563,7 @@
       "id": "google/gemma-3-4b-it",
       "name": "Gemma 3 4B IT",
       "context": 131072,
-      "max_output": 131072,
+      "max_output": 16384,
       "image_input": true
     },
     {
@@ -1598,7 +1605,7 @@
       "id": "google/gemma-4-31b-it:tee",
       "name": "Gemma 4 31B (TEE)",
       "context": 262144,
-      "max_output": 32768,
+      "max_output": 65536,
       "image_input": true
     },
     {
@@ -1633,7 +1640,7 @@
       "id": "meta-llama/llama-3.1-8b-instruct",
       "name": "Llama-3.1-8B-Instruct",
       "context": 131072,
-      "max_output": 4096,
+      "max_output": 16384,
       "image_input": false
     },
     {
@@ -1742,6 +1749,13 @@
       "image_input": false
     },
     {
+      "id": "mistralai/mistral-nemo:tee",
+      "name": "Mistral Nemo (TEE)",
+      "context": 131072,
+      "max_output": 65536,
+      "image_input": false
+    },
+    {
       "id": "mistralai/mistral-small-24b-instruct-2501",
       "name": "Mistral Small 3",
       "context": 32768,
@@ -1822,14 +1836,14 @@
       "id": "moonshotai/kimi-k3.1-pro:tee",
       "name": "Kimi K3.1 Pro (TEE)",
       "context": 1048576,
-      "max_output": 1048576,
+      "max_output": 65535,
       "image_input": true
     },
     {
-      "id": "moonshotai/kimi-k3:tee",
-      "name": "Kimi K3 (TEE)",
+      "id": "moonshotai/kimi-k3.2-flash",
+      "name": "Kimi K3.2 Flash",
       "context": 1048576,
-      "max_output": 65535,
+      "max_output": 1048576,
       "image_input": true
     },
     {
@@ -2183,6 +2197,13 @@
       "image_input": false
     },
     {
+      "id": "openai/gpt-oss-120b:tee",
+      "name": "gpt-oss-120b (TEE)",
+      "context": 131072,
+      "max_output": 65536,
+      "image_input": false
+    },
+    {
       "id": "openai/gpt-oss-20b",
       "name": "GPT OSS 20B",
       "context": 131072,
@@ -2253,6 +2274,13 @@
       "image_input": false
     },
     {
+      "id": "qwen/qwen3-30b-a3b-instruct-2507:tee",
+      "name": "Qwen3 30B A3B Instruct 2507 (TEE)",
+      "context": 262144,
+      "max_output": 65536,
+      "image_input": false
+    },
+    {
       "id": "qwen/qwen3-32b",
       "name": "Qwen3 32B",
       "context": 131072,
@@ -2288,10 +2316,17 @@
       "image_input": false
     },
     {
+      "id": "qwen/qwen3-coder-next:tee",
+      "name": "Qwen3 Coder Next (TEE)",
+      "context": 262144,
+      "max_output": 65536,
+      "image_input": false
+    },
+    {
       "id": "qwen/qwen3-next-80b-a3b-instruct",
       "name": "Qwen3-Next 80B-A3B Instruct",
       "context": 262144,
-      "max_output": 32768,
+      "max_output": 16384,
       "image_input": false
     },
     {
@@ -2304,6 +2339,13 @@
     {
       "id": "qwen/qwen3-vl-30b-a3b-instruct",
       "name": "Qwen3 VL 30B A3B Instruct",
+      "context": 262144,
+      "max_output": 16384,
+      "image_input": true
+    },
+    {
+      "id": "qwen/qwen3-vl-30b-a3b-instruct:tee",
+      "name": "Qwen3 VL 30B A3B Instruct (TEE)",
       "context": 262144,
       "max_output": 16384,
       "image_input": true
@@ -2340,14 +2382,14 @@
       "id": "qwen/qwen3.5-35b-a3b",
       "name": "Qwen3.5 35B-A3B",
       "context": 262144,
-      "max_output": 131072,
+      "max_output": 81920,
       "image_input": true
     },
     {
       "id": "qwen/qwen3.5-397b-a17b",
       "name": "Qwen3.5 397B-A17B",
       "context": 262144,
-      "max_output": 81920,
+      "max_output": 65536,
       "image_input": true
     },
     {
@@ -2417,7 +2459,7 @@
       "id": "qwen/qwen3.7-flash",
       "name": "Qwen3.7 Flash",
       "context": 1000000,
-      "max_output": 65536,
+      "max_output": 131072,
       "image_input": true
     },
     {
@@ -2452,7 +2494,7 @@
       "id": "qwen/qwen3.8-27b:tee",
       "name": "Qwen3.8 27B (TEE)",
       "context": 262144,
-      "max_output": 65536,
+      "max_output": 131072,
       "image_input": true
     },
     {

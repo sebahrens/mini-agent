@@ -70,11 +70,16 @@ impl LongContextPrices {
     /// The tier for `provider/model`, but only while the session is billed
     /// at that model's catalog base rate: a configured custom price is not
     /// silently replaced by catalog premiums.
-    pub(crate) fn for_model(provider: &str, model: &str, base_input: Option<f64>) -> Option<Self> {
-        let tier = crate::models_catalog::model_long_context(provider, model)?;
-        let catalog_input = crate::models_catalog::catalog_entry(provider, model)?.input_price?;
-        let base = base_input?;
-        ((base - catalog_input).abs() <= 1e-9).then_some(tier)
+    pub(crate) fn for_model(
+        provider: &str,
+        model: &str,
+        base_prices: Option<(f64, f64)>,
+    ) -> Option<Self> {
+        let (input, output) = base_prices?;
+        let (entry, tier) = crate::models_catalog::model_long_context(provider, model)?;
+        let (catalog_input, catalog_output) = entry.input_price.zip(entry.output_price)?;
+        ((input - catalog_input).abs() <= 1e-9 && (output - catalog_output).abs() <= 1e-9)
+            .then_some(tier)
     }
 
     /// The premium rates replacing `(input, output, cache)`; cache tiers keep
@@ -1215,8 +1220,9 @@ mod long_context_tests {
 
     #[test]
     fn long_context_premium_prices_large_prompts_per_request() {
-        let tier = LongContextPrices::for_model("gemini", "gemini-3.1-pro-preview", Some(2.0))
-            .expect("catalog tier for Gemini 3.1 Pro");
+        let tier =
+            LongContextPrices::for_model("gemini", "gemini-3.1-pro-preview", Some((2.0, 12.0)))
+                .expect("catalog tier for Gemini 3.1 Pro");
         assert_eq!(tier.threshold, 200_000);
         let base = crate::spend::PriceSnapshot::capture(
             Some((2.0, 12.0)),
@@ -1239,10 +1245,14 @@ mod long_context_tests {
         );
         // A custom configured price is never replaced by catalog premiums.
         assert!(
-            LongContextPrices::for_model("gemini", "gemini-3.1-pro-preview", Some(9.0)).is_none()
+            LongContextPrices::for_model("gemini", "gemini-3.1-pro-preview", Some((9.0, 12.0)))
+                .is_none()
         );
         assert!(LongContextPrices::for_model("gemini", "gemini-3.1-pro-preview", None).is_none());
-        assert!(LongContextPrices::for_model("anthropic", "claude-fable-5", Some(10.0)).is_none());
+        assert!(
+            LongContextPrices::for_model("anthropic", "claude-fable-5", Some((10.0, 50.0)))
+                .is_none()
+        );
     }
 
     #[test]
@@ -1289,11 +1299,23 @@ mod long_context_tests {
             session.total_cost
         );
         let tier =
-            LongContextPrices::for_model("gemini", "gemini-3.1-pro-preview", Some(2.0)).unwrap();
+            LongContextPrices::for_model("gemini", "gemini-3.1-pro-preview", Some((2.0, 12.0)))
+                .unwrap();
         let label = crate::spend::long_context_label(&tier);
         assert!(
             label.contains("over 200000 tokens") && label.contains("$4/M input"),
             "{label}"
         );
+    }
+
+    #[test]
+    fn session_keeps_custom_output_price_above_long_context_threshold() {
+        let mut session =
+            crate::session::Session::new("gemini", "gemini-3.1-pro-preview", 1_048_576, "");
+        session.input_token_cost = 2.0;
+        session.output_token_cost = 25.0;
+        session.charge_usage_delta(prompt(300_000, 1_000), false);
+        let expected = 0.3 * 2.0 + 0.001 * 25.0;
+        assert!((session.total_cost - expected).abs() < 1e-9);
     }
 }
