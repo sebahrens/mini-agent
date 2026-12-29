@@ -467,3 +467,17 @@ output while keeping the outcome and extensions. The application uses it when a
 stream-json control driver rewrote a tool call's arguments, so the model sees
 which arguments actually ran. No dependency version, checksum or dispatch
 behaviour changes.
+
+### Standalone dependency audit (mini-agent-jtliv)
+
+The normalized manifest and standalone lockfile update the optional PDF, EPUB
+and MCP dependencies and the test MCP client. The optional Discord integration
+uses Serenity's native TLS backend to avoid the rustls 0.22 dependency of its
+default WebSocket transport. The MCP adapter and test servers use rmcp 3's
+request metadata, content blocks and call responses. The application does
+not enable these Rig features. Its own MCP client uses the root lockfile.
+
+The crates.io archive omits the PDF and EPUB loader fixtures. To run those
+standalone tests, provide `dummy.epub`, `dummy.pdf`, `file-id-verifiers.pdf`
+and `pages.pdf` under the repository's `tests/data/` from the upstream
+`tests/data/` at the revision in `.cargo_vcs_info.json`.

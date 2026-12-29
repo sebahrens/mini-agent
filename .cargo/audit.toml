@@ -1,7 +1,5 @@
 [advisories]
-# Fail on vulnerabilities rated medium or higher. Advisories without a CVSS
-# score remain reportable and are handled by the deny policy below.
-severity_threshold = "medium"
+# Leave severity unfiltered so low and unscored vulnerabilities also fail.
 informational_warnings = ["unmaintained", "unsound", "notice"]
 ignore = []
 

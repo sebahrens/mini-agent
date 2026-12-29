@@ -1,7 +1,8 @@
 # Crossterm 0.29.0 snapshot
 
 This directory contains the MIT-licensed crates.io `crossterm` 0.29.0 archive,
-including its original LICENSE, authors, Cargo.toml.orig and Cargo.lock.
+including its original LICENSE, authors and Cargo.toml.orig. The standalone
+Cargo.lock was refreshed for RustSec advisories (mini-agent-jtliv).
 
 - Upstream: https://github.com/crossterm-rs/crossterm
 - Archive: https://static.crates.io/crates/crossterm/crossterm-0.29.0.crate

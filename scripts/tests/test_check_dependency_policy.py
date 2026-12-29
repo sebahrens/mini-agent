@@ -71,18 +71,13 @@ class DependencyPolicyTests(unittest.TestCase):
             )
         )
 
-    def test_fake_high_severity_advisory_fails(self) -> None:
-        self.assertTrue(
-            policy.dependency_is_denied(
-                self.audit,
-                self.deny,
-                {
-                    "kind": "advisory",
-                    "id": "RUSTSEC-2099-0001",
-                    "severity": "high",
-                },
-            )
-        )
+    def test_advisories_fail_even_when_low_or_unscored(self) -> None:
+        for severity in ("low", "medium", "high", "critical", None):
+            case = {"kind": "advisory", "id": "RUSTSEC-2099-0001"}
+            if severity:
+                case["severity"] = severity
+            with self.subTest(severity=severity):
+                self.assertTrue(policy.dependency_is_denied(self.audit, self.deny, case))
 
     def test_fake_unknown_git_source_fails(self) -> None:
         self.assertTrue(

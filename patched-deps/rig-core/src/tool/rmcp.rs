@@ -31,7 +31,7 @@
 //!
 //! # Per-call metadata
 //!
-//! [`McpTool`] forwards an [`rmcp::model::Meta`] (re-exported here as [`Meta`])
+//! [`McpTool`] forwards an [`rmcp::model::RequestMetaObject`] (re-exported here as [`Meta`])
 //! placed in a [`ToolCallExtensions`] as the MCP request's `_meta` (SEP-1319) —
 //! the idiomatic channel for per-call values such as auth tokens, session ids,
 //! or A2A `context_id`/`task_id`, which the model never sees:
@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::ServiceExt;
-use rmcp::model::RawContent;
+use rmcp::model::ContentBlock;
 use tokio::sync::RwLock;
 
 use crate::completion::ToolDefinition;
@@ -62,9 +62,9 @@ use crate::tool::{
 };
 use crate::wasm_compat::WasmBoxedFuture;
 
-/// Re-export of [`rmcp::model::Meta`]: place one in a [`ToolCallExtensions`] to have
+/// Re-export of [`rmcp::model::RequestMetaObject`]: place one in a [`ToolCallExtensions`] to have
 /// [`McpTool`] forward it as a call's MCP `_meta` (see the module docs).
-pub use rmcp::model::Meta;
+pub use rmcp::model::RequestMetaObject as Meta;
 
 /// Default per-call timeout applied to MCP tools (see issue #1914).
 ///
@@ -217,12 +217,12 @@ impl McpTool {
     /// `meta`, when present, is attached as the MCP request's `_meta`
     /// (SEP-1319) — the idiomatic channel for per-call metadata such as auth
     /// tokens, session ids, or A2A `context_id`/`task_id`. It is supplied by a
-    /// caller that places an [`rmcp::model::Meta`] into the
+    /// caller that places an [`rmcp::model::RequestMetaObject`] into the
     /// [`ToolCallExtensions`]; otherwise the call behaves exactly as before.
     fn execute(
         &self,
         args: String,
-        meta: Option<rmcp::model::Meta>,
+        meta: Option<Meta>,
     ) -> WasmBoxedFuture<'_, Result<String, McpToolError>> {
         let name = self.definition.name.clone();
 
@@ -273,8 +273,7 @@ impl McpTool {
                 let error_msg = result
                     .content
                     .into_iter()
-                    .map(|x| x.raw.as_text().map(|y| y.to_owned()))
-                    .map(|x| x.map(|x| x.clone().text))
+                    .map(|x| x.as_text().map(|y| y.text.clone()))
                     .collect::<Option<Vec<String>>>();
 
                 // The MCP tool ran and reported its own error result — a handled
@@ -293,12 +292,12 @@ impl McpTool {
             let mut content = String::new();
 
             for item in result.content {
-                let chunk = match item.raw {
-                    rmcp::model::RawContent::Text(raw) => raw.text,
-                    rmcp::model::RawContent::Image(raw) => {
+                let chunk = match item {
+                    ContentBlock::Text(raw) => raw.text,
+                    ContentBlock::Image(raw) => {
                         format!("data:{};base64,{}", raw.mime_type, raw.data)
                     }
-                    rmcp::model::RawContent::Resource(raw) => match raw.resource {
+                    ContentBlock::Resource(raw) => match raw.resource {
                         rmcp::model::ResourceContents::TextResourceContents {
                             uri,
                             mime_type,
@@ -320,8 +319,14 @@ impl McpTool {
                             "{mime_type}{uri}:{blob}",
                             mime_type = mime_type.map(|m| format!("data:{m};")).unwrap_or_default(),
                         ),
+                        _ => {
+                            return Err(McpToolError::new(
+                                ToolFailureKind::Other,
+                                "MCP tool returned an unsupported resource type".to_string(),
+                            ));
+                        }
                     },
-                    RawContent::Audio(_) => {
+                    ContentBlock::Audio(_) => {
                         return Err(McpToolError::new(
                             ToolFailureKind::Other,
                             "MCP tool returned audio content, which Rig does not support yet"
@@ -365,7 +370,7 @@ impl ToolDyn for McpTool {
         Box::pin(async move { self.execute(args, None).await.map_err(ToolError::from) })
     }
 
-    /// Forwards an [`rmcp::model::Meta`] from the [`ToolCallExtensions`], if present,
+    /// Forwards an [`rmcp::model::RequestMetaObject`] from the [`ToolCallExtensions`], if present,
     /// as the MCP request's `_meta`. This lets callers attach per-call metadata
     /// (auth, session, A2A `context_id`/`task_id`) to MCP tool invocations
     /// without exposing it to the model. Absent a `Meta`, behaves like
@@ -375,7 +380,7 @@ impl ToolDyn for McpTool {
         args: String,
         extensions: &'a ToolCallExtensions,
     ) -> WasmBoxedFuture<'a, Result<String, ToolError>> {
-        let meta = extensions.get::<rmcp::model::Meta>().cloned();
+        let meta = extensions.get::<Meta>().cloned();
         Box::pin(async move { self.execute(args, meta).await.map_err(ToolError::from) })
     }
 
@@ -389,7 +394,7 @@ impl ToolDyn for McpTool {
         args: String,
         extensions: &'a ToolCallExtensions,
     ) -> WasmBoxedFuture<'a, ToolExecutionResult> {
-        let meta = extensions.get::<rmcp::model::Meta>().cloned();
+        let meta = extensions.get::<Meta>().cloned();
         Box::pin(async move {
             match self.execute(args, meta).await {
                 Ok(output) => ToolExecutionResult::success(output),
@@ -442,7 +447,7 @@ pub enum McpClientError {
 /// The returned `RunningService` keeps the MCP connection alive. When the
 /// server updates its tools, the handler automatically syncs with the tool server.
 pub struct McpClientHandler {
-    client_info: rmcp::model::ClientInfo,
+    client_info: rmcp::model::ClientConfig,
     tool_server_handle: ToolServerHandle,
     /// Per-call timeout applied to every MCP tool this handler registers
     /// (see issue #1914). Defaults to [`DEFAULT_MCP_TOOL_TIMEOUT`].
@@ -458,7 +463,10 @@ impl McpClientHandler {
     /// The `tool_server_handle` should be a clone of the handle used by the agent,
     /// so that tool updates are reflected in agent requests. Registered tools get
     /// [`DEFAULT_MCP_TOOL_TIMEOUT`]; change it with [`McpClientHandler::with_timeout`].
-    pub fn new(client_info: rmcp::model::ClientInfo, tool_server_handle: ToolServerHandle) -> Self {
+    pub fn new(
+        client_info: rmcp::model::ClientConfig,
+        tool_server_handle: ToolServerHandle,
+    ) -> Self {
         Self {
             client_info,
             tool_server_handle,
@@ -524,7 +532,7 @@ impl McpClientHandler {
 }
 
 impl rmcp::handler::client::ClientHandler for McpClientHandler {
-    fn get_info(&self) -> rmcp::model::ClientInfo {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
         self.client_info.clone()
     }
 
@@ -580,7 +588,7 @@ mod tests {
     use serde_json::json;
     use tokio::sync::RwLock;
 
-    use super::McpClientHandler;
+    use super::{McpClientHandler, Meta};
     use crate::tool::server::ToolServer;
 
     /// An MCP server whose tool list can be swapped at runtime.
@@ -602,8 +610,8 @@ mod tests {
     }
 
     impl ServerHandler for DynamicToolServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                 .with_protocol_version(ProtocolVersion::LATEST)
                 .with_server_info(Implementation::new("test-dynamic-server", "0.1.0"))
         }
@@ -621,11 +629,12 @@ mod tests {
             &self,
             request: CallToolRequestParams,
             _context: RequestContext<RoleServer>,
-        ) -> Result<CallToolResult, ErrorData> {
-            Ok(CallToolResult::success(vec![Content::text(format!(
+        ) -> Result<CallToolResponse, ErrorData> {
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "called {}",
                 request.name
-            ))]))
+            ))])
+            .into())
         }
     }
 
@@ -652,8 +661,8 @@ mod tests {
     struct HangingToolServer;
 
     impl ServerHandler for HangingToolServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                 .with_protocol_version(ProtocolVersion::LATEST)
                 .with_server_info(Implementation::new("hanging-server", "0.1.0"))
         }
@@ -673,11 +682,11 @@ mod tests {
             &self,
             _request: CallToolRequestParams,
             _context: RequestContext<RoleServer>,
-        ) -> Result<CallToolResult, ErrorData> {
+        ) -> Result<CallToolResponse, ErrorData> {
             // Never resolves: the crux of the reproduction. No response is ever
             // sent, so the client's `call_tool` future (and therefore rig's
             // `McpTool::call`) never completes.
-            std::future::pending::<Result<CallToolResult, ErrorData>>().await
+            std::future::pending::<Result<CallToolResponse, ErrorData>>().await
         }
     }
 
@@ -703,7 +712,7 @@ mod tests {
             _service.waiting().await.expect("server error");
         });
 
-        let client_info = ClientInfo::default();
+        let client_info = ClientConfig::default();
         let handler = McpClientHandler::new(client_info, tool_server_handle.clone());
 
         let _mcp_service = handler
@@ -737,7 +746,7 @@ mod tests {
                 .expect("server failed to start")
         });
 
-        let client_info = ClientInfo::default();
+        let client_info = ClientConfig::default();
         let handler = McpClientHandler::new(client_info, tool_server_handle.clone());
 
         let _mcp_service = handler
@@ -785,7 +794,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_mcp_client_handler_get_info_delegates() {
-        let client_info = ClientInfo::new(
+        let client_info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("test-client", "1.0.0"),
         );
@@ -826,7 +835,7 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((client_from_server, client_to_server))
             .await
             .expect("client connect failed");
@@ -875,9 +884,9 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        // A bare client (`ClientInfo` implements `ClientHandler`); `.peer()` is
+        // A bare client (`ClientConfig` implements `ClientHandler`); `.peer()` is
         // the `ServerSink` that rig stores inside every `McpTool`.
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((client_from_server, client_to_server))
             .await
             .expect("client connect failed");
@@ -931,7 +940,7 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((client_from_server, client_to_server))
             .await
             .expect("client connect failed");
@@ -988,7 +997,7 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((client_from_server, client_to_server))
             .await
             .expect("client connect failed");
@@ -1030,7 +1039,7 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        let handler = McpClientHandler::new(ClientInfo::default(), tool_server_handle.clone())
+        let handler = McpClientHandler::new(ClientConfig::default(), tool_server_handle.clone())
             .with_timeout(Duration::from_millis(200));
         let _mcp_service = handler
             .connect((client_from_server, client_to_server))
@@ -1069,7 +1078,7 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((client_from_server, client_to_server))
             .await
             .expect("client connect failed");
@@ -1108,8 +1117,8 @@ mod tests {
     }
 
     impl ServerHandler for MetaCapturingServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                 .with_protocol_version(ProtocolVersion::LATEST)
                 .with_server_info(Implementation::new("meta-capturing-server", "0.1.0"))
         }
@@ -1129,15 +1138,15 @@ mod tests {
             &self,
             _request: CallToolRequestParams,
             context: RequestContext<RoleServer>,
-        ) -> Result<CallToolResult, ErrorData> {
+        ) -> Result<CallToolResponse, ErrorData> {
             // rmcp's router moves the request's `_meta` into `RequestContext.meta`
             // (a `std::mem::swap`), so the forwarded metadata lands here.
             *self.seen_meta.write().await = Some(context.meta.clone());
-            Ok(CallToolResult::success(vec![Content::text("ok")]))
+            Ok(CallToolResult::success(vec![ContentBlock::text("ok")]).into())
         }
     }
 
-    /// `McpTool::call_with_extensions` forwards an [`rmcp::model::Meta`] placed in the
+    /// `McpTool::call_with_extensions` forwards an [`rmcp::model::RequestMetaObject`] placed in the
     /// [`ToolCallExtensions`] as the request's `_meta`, so callers can attach per-call
     /// auth/session metadata to MCP tool invocations (the A2A use-case).
     #[tokio::test]
@@ -1162,7 +1171,7 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((client_from_server, client_to_server))
             .await
             .expect("client connect failed");
@@ -1269,7 +1278,7 @@ mod tests {
             running.waiting().await.expect("server error");
         });
 
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((client_from_server, client_to_server))
             .await
             .expect("client connect failed");

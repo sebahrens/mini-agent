@@ -188,7 +188,11 @@ class Phase6CiWorkflowTests(unittest.TestCase):
                 self.assertIn("id: cache-key", derive)
                 # OS, runner image (ImageOS) and the feature row are all in the key.
                 self.assertIn("${RUNNER_OS}-${ImageOS:-unknown}-", derive)
-                self.assertIn("CACHE_ROW: ${{ matrix.features }}", derive)
+                if name in ("clippy", "test", "windows-hooks-compile"):
+                    self.assertIn("CACHE_ROW: ${{ matrix.features }}", derive)
+                else:
+                    self.assertIn("CACHE_ROW: ''", derive)
+                    self.assertNotIn("matrix.features", body)
                 self.assertLess(
                     body.index("Derive the compiled-dependency cache key"),
                     body.index("- name: Install Rust"),

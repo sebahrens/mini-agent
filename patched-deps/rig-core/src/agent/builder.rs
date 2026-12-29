@@ -741,8 +741,8 @@ mod tests {
         use crate::tool::ToolDyn;
         use crate::tool::rmcp::DEFAULT_MCP_TOOL_TIMEOUT;
         use rmcp::model::{
-            CallToolRequestParams, CallToolResult, ClientInfo, ErrorData, Implementation,
-            ProtocolVersion, ServerCapabilities, ServerInfo, Tool,
+            CallToolRequestParams, CallToolResponse, ClientConfig, ErrorData, Implementation,
+            ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
         };
         use rmcp::service::RequestContext;
         use rmcp::{RoleServer, ServerHandler, ServiceExt};
@@ -752,8 +752,8 @@ mod tests {
         #[derive(Clone)]
         struct HangingServer;
         impl ServerHandler for HangingServer {
-            fn get_info(&self) -> ServerInfo {
-                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            fn get_info(&self) -> ServerConfig {
+                ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                     .with_protocol_version(ProtocolVersion::LATEST)
                     .with_server_info(Implementation::new("builder-timeout-test", "0.1.0"))
             }
@@ -761,8 +761,8 @@ mod tests {
                 &self,
                 _request: CallToolRequestParams,
                 _context: RequestContext<RoleServer>,
-            ) -> Result<CallToolResult, ErrorData> {
-                std::future::pending::<Result<CallToolResult, ErrorData>>().await
+            ) -> Result<CallToolResponse, ErrorData> {
+                std::future::pending::<Result<CallToolResponse, ErrorData>>().await
             }
         }
 
@@ -780,7 +780,7 @@ mod tests {
             let running = HangingServer.serve((sfc, s2c)).await.expect("server start");
             running.waiting().await.expect("server error");
         });
-        let client = ClientInfo::default()
+        let client = ClientConfig::default()
             .serve((cfs, c2s))
             .await
             .expect("client connect");

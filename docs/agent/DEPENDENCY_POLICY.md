@@ -1,15 +1,18 @@
 # Dependency security and license policy
 
-The committed `Cargo.lock` is the dependency-review artifact. CI rejects a
+The root `Cargo.lock` defines the application dependency graph. CI rejects a
 manifest that cannot resolve with `--locked`, audits that exact file, applies
 license and source rules from `deny.toml`, and fails if any policy command
 changes the lockfile.
 
 ## Enforced gates
 
-- `cargo audit` fails for RustSec vulnerabilities rated medium or higher,
-  unsound advisories, and yanked releases. It fetches a current, non-stale
-  advisory database.
+- `cargo audit` fails for all RustSec vulnerabilities, including low and
+  unscored findings, unsound advisories, and yanked releases. It fetches a
+  fresh advisory database for the root scan and reuses that snapshot for
+  every tracked nested `Cargo.lock`. These independent lockfiles cover the
+  QuickJS research harness and standalone tests and optional features of
+  the patched dependencies. Cargo ignores them when building the application.
 - `cargo deny --locked check bans licenses sources` rejects wildcard version
   requirements, unapproved licenses, unknown registries, and unknown git
   sources. Git exceptions must pin a full revision.
@@ -62,7 +65,7 @@ Fix or replace the dependency first. If a temporary exception is unavoidable:
 `python3 scripts/check_dependency_policy.py` rejects orphaned projections,
 missing projections, malformed ownership, overlong durations, and expired
 entries. `python3 scripts/tests/test_check_dependency_policy.py` proves that a
-synthetic denied license, high-severity advisory, unknown git source, and
+synthetic denied license, advisory at any severity, unknown git source, and
 expired exception are rejected.
 
 ## Updates
@@ -94,7 +97,10 @@ python3 scripts/tests/test_check_dependency_policy.py
 python3 scripts/check_dependency_policy.py
 cargo metadata --locked --all-features --format-version 1 > /dev/null
 cargo audit --file Cargo.lock
+git ls-files -z -- '*/Cargo.lock' | while IFS= read -r -d '' lockfile; do
+  cargo audit --no-fetch --file "$lockfile"
+done
 cargo deny --locked check bans licenses sources
 cargo deny check advisories
-git diff --exit-code -- Cargo.lock
+git diff --exit-code -- Cargo.lock '*/Cargo.lock'
 ```

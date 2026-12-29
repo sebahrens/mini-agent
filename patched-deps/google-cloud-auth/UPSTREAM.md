@@ -24,3 +24,7 @@ TLS amendment (mini-agent-vb5vw.56): the reqwest dependency drops the `rustls-no
 With native-tls enabled in the root crate, reqwest always selects native-tls for default clients and
 this crate never calls `use_rustls_tls()`, so the rustls client layer (hyper-rustls, tokio-rustls,
 rustls-platform-verifier) was linked unused. The `rustls` crate dependency stays for RSA JWT signing.
+
+Standalone tests (mini-agent-jtliv) use rsa 0.10 to resolve RUSTSEC-2023-0071.
+The fixture imports, integer parsing and JWK encoding use the updated API.
+Only the dev dependency, test code and standalone lockfile changed for this update.

@@ -8,7 +8,7 @@ edition = "2024"
 description = "QuickJS harness PoC — research artifact, not production"
 
 [dependencies]
-rquickjs = "0.12.1"
+rquickjs = "0.15"
 ureq = "3.3.0"
 
 # QuickJS assumes an 8 MiB thread stack (the Linux glibc default).

@@ -837,7 +837,7 @@ jobs:
         id: cache-key
         shell: bash
         env:
-          CACHE_ROW: ${{ matrix.features }}
+          CACHE_ROW: ''
         run: |
           slug=$(printf '%s' "$CACHE_ROW" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g;s/^-//;s/-$//')
           echo "key=${RUNNER_OS}-${ImageOS:-unknown}-${slug:-default}" >> "$GITHUB_OUTPUT"
@@ -917,7 +917,7 @@ jobs:
           mode: check
           job: parallel-test-smoke
           classes: production+tests
-          row: ${{ matrix.features }}
+          row: ''
 
       - name: Prepare guarded Git runtime
         if: steps.fp.outputs.skip != 'true'
@@ -938,7 +938,7 @@ jobs:
         id: cache-key
         shell: bash
         env:
-          CACHE_ROW: ${{ matrix.features }}
+          CACHE_ROW: ''
         run: |
           slug=$(printf '%s' "$CACHE_ROW" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g;s/^-//;s/-$//')
           echo "key=${RUNNER_OS}-${ImageOS:-unknown}-${slug:-default}" >> "$GITHUB_OUTPUT"
@@ -999,7 +999,7 @@ jobs:
         id: cache-key
         shell: bash
         env:
-          CACHE_ROW: ${{ matrix.features }}
+          CACHE_ROW: ''
         run: |
           slug=$(printf '%s' "$CACHE_ROW" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g;s/^-//;s/-$//')
           echo "key=${RUNNER_OS}-${ImageOS:-unknown}-${slug:-default}" >> "$GITHUB_OUTPUT"
@@ -3375,7 +3375,7 @@ jobs:
         id: cache-key
         shell: bash
         env:
-          CACHE_ROW: ${{ matrix.features }}
+          CACHE_ROW: ''
         run: |
           slug=$(printf '%s' "$CACHE_ROW" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g;s/^-//;s/-$//')
           echo "key=${RUNNER_OS}-${ImageOS:-unknown}-${slug:-default}" >> "$GITHUB_OUTPUT"
@@ -3442,7 +3442,7 @@ jobs:
         id: cache-key
         shell: bash
         env:
-          CACHE_ROW: ${{ matrix.features }}
+          CACHE_ROW: ''
         run: |
           slug=$(printf '%s' "$CACHE_ROW" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g;s/^-//;s/-$//')
           echo "key=${RUNNER_OS}-${ImageOS:-unknown}-${slug:-default}" >> "$GITHUB_OUTPUT"
@@ -3636,8 +3636,13 @@ jobs:
         with:
           tool: cargo-audit@0.22.1,cargo-deny@0.19.4
 
-      - name: Audit the committed lockfile
-        run: cargo audit --file Cargo.lock
+      - name: Audit all tracked Rust lockfiles against one advisory snapshot
+        shell: bash
+        run: |
+          cargo audit --file Cargo.lock
+          git ls-files -z -- '*/Cargo.lock' | while IFS= read -r -d '' lockfile; do
+            cargo audit --no-fetch --file "$lockfile"
+          done
 
       - name: Check licenses, sources, and versions
         run: cargo deny --locked check bans licenses sources
@@ -3646,7 +3651,7 @@ jobs:
         run: cargo deny check advisories
 
       - name: Reject lockfile changes made by policy tooling
-        run: git diff --exit-code -- Cargo.lock
+        run: git diff --exit-code -- Cargo.lock '*/Cargo.lock'
 
   # The one required status check. Branch protection on main and the release
   # workflow's verify-ci job both key on this job name, so it needs every other

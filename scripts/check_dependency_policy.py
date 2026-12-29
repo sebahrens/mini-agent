@@ -202,8 +202,8 @@ def validate_policy(root: Path, *, today: dt.date | None = None) -> None:
 
     audit_advisories = audit.get("advisories", {})
     require(
-        audit_advisories.get("severity_threshold") == "medium",
-        "cargo-audit severity threshold must be medium",
+        "severity_threshold" not in audit_advisories,
+        "cargo-audit must report vulnerabilities at every severity",
     )
     require(
         audit.get("database", {}).get("fetch") is True
@@ -300,9 +300,11 @@ def validate_policy(root: Path, *, today: dt.date | None = None) -> None:
         "python3 scripts/check_dependency_policy.py",
         "cargo metadata --locked --all-features --format-version 1",
         "cargo audit --file Cargo.lock",
+        "git ls-files -z -- '*/Cargo.lock'",
+        'cargo audit --no-fetch --file "$lockfile"',
         "cargo deny --locked check bans licenses sources",
         "cargo deny check advisories",
-        "git diff --exit-code -- Cargo.lock",
+        "git diff --exit-code -- Cargo.lock '*/Cargo.lock'",
     ]
     for command in required_commands:
         require(command in workflow, f"required CI policy command is missing: {command}")
@@ -326,10 +328,11 @@ def dependency_is_denied(
     if kind == "advisory":
         threshold = audit.get("advisories", {}).get("severity_threshold")
         ignored = set(audit.get("advisories", {}).get("ignore", []))
-        return (
-            case["id"] not in ignored
-            and SEVERITY_ORDER[case["severity"]] >= SEVERITY_ORDER[threshold]
-        )
+        if case["id"] in ignored:
+            return False
+        if threshold is None or "severity" not in case:
+            return True
+        return SEVERITY_ORDER[case["severity"]] >= SEVERITY_ORDER[threshold]
     raise PolicyError(f"unsupported synthetic case: {kind}")
 
 
