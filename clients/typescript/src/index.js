@@ -8,7 +8,6 @@ export const PROTOCOL = 'mini-agent-control/1';
 /** Builds the argv for the headless stream-json session. */
 export function buildArgs(options = {}) {
   const args = ['-p'];
-  if (options.prompt) args.push(options.prompt);
   args.push('--input-format', 'stream-json', '--output', 'stream-json', '--stream-json-control');
   args.push('--stream-json-schema', options.schema ?? 'claude');
   if (options.includePartialMessages) args.push('--include-partial-messages');
@@ -17,7 +16,9 @@ export function buildArgs(options = {}) {
   if (options.model) args.push('--model', options.model);
   if (options.permissionMode) args.push('--permission-mode', options.permissionMode);
   if (options.continueSession) args.push('--continue');
-  return [...args, ...(options.extraArgs ?? [])];
+  args.push(...(options.extraArgs ?? []));
+  if (options.prompt) args.push('--', options.prompt);
+  return args;
 }
 
 /**
@@ -25,6 +26,8 @@ export function buildArgs(options = {}) {
  * `result`); `can_use_tool` asks are answered through `options.canUseTool` and are not yielded.
  */
 export class Session {
+  #launchError;
+
   constructor(options = {}) {
     this.options = options;
     this.nextId = 1;
@@ -43,7 +46,10 @@ export class Session {
       this.#finish();
       resolve({ code, signal });
     }));
-    this.child.on('error', (error) => { this.error = error; this.#finish(); });
+    this.child.on('error', (error) => {
+      this.#launchError = error;
+      this.#finish();
+    });
     this.child.stdin.on('error', (error) => {
       this.#rejectPending(new Error('mini-agent stdin write failed', { cause: error }));
     });
@@ -52,8 +58,11 @@ export class Session {
 
   #finish() {
     this.closed = true;
-    this.#rejectPending(new Error('mini-agent exited'));
-    for (const waiter of this.waiters.splice(0)) waiter(undefined);
+    this.#rejectPending(this.#launchError ?? new Error('mini-agent exited'));
+    for (const waiter of this.waiters.splice(0)) {
+      if (this.#launchError) waiter.reject(this.#launchError);
+      else waiter.resolve(undefined);
+    }
   }
 
   #rejectPending(error) {
@@ -63,7 +72,7 @@ export class Session {
 
   #push(record) {
     const waiter = this.waiters.shift();
-    if (waiter) waiter(record); else this.queue.push(record);
+    if (waiter) waiter.resolve(record); else this.queue.push(record);
   }
 
   #line(line) {
@@ -132,7 +141,7 @@ export class Session {
   setModel(model) { return this.control('set_model', { model }); }
   setPermissionMode(mode) { return this.control('set_permission_mode', { mode }); }
 
-  /** Next record, or `undefined` once the process has exited and the queue is empty. */
+  /** Next record, or `undefined` after exit and after draining the queue. Rejects on launch failure. */
   next() {
     if (!this.readQueue.length && this.queue.length) {
       // Reverse each batch once, then pop in arrival order. New records
@@ -141,8 +150,9 @@ export class Session {
       this.queue = [];
     }
     if (this.readQueue.length) return Promise.resolve(this.readQueue.pop());
+    if (this.#launchError) return Promise.reject(this.#launchError);
     if (this.closed) return Promise.resolve(undefined);
-    return new Promise((resolve) => this.waiters.push(resolve));
+    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
   }
 
   async *messages() {
@@ -170,12 +180,19 @@ export class Session {
 
 /** Runs one prompt to completion: yields its records, then ends the session. */
 export async function* query({ prompt, options = {} }) {
+  if (!prompt.trim()) throw new TypeError('prompt must not be blank');
   const session = new Session({ ...options, prompt });
+  let exit;
   try {
-    for await (const record of session.turn()) yield record;
+    for await (const record of session.turn()) {
+      yield record;
+      if (record.type === 'result') return;
+    }
   } finally {
-    await session.close();
+    exit = await session.close();
   }
+  const status = exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code}`;
+  throw new Error(`mini-agent exited before sending a result (${status})`);
 }
 
 /** Validates a record against the minimal shape every stream-json record shares. */

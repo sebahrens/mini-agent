@@ -31,6 +31,49 @@ describe('Conversation', () => {
     expect(session.prompt).toHaveBeenCalledTimes(2);
   });
 
+  it('shares the pending session between command discovery and the first prompt', async () => {
+    const session = fakeSession(['end_turn']);
+    let finish!: (session: ConversationSession) => void;
+    const opening = new Promise<ConversationSession>(resolve => { finish = resolve; });
+    const create = vi.fn(() => opening);
+    const conversation = new Conversation(create);
+
+    const commands = conversation.current();
+    const prompt = conversation.prompt('hello', vi.fn(), new AbortController().signal);
+    finish(session);
+
+    await expect(commands).resolves.toBe(session);
+    await expect(prompt).resolves.toBe('end_turn');
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it('can retry after an initial session creation fails', async () => {
+    const session = fakeSession(['end_turn']);
+    const create = vi.fn().mockRejectedValueOnce(new Error('attach failed')).mockResolvedValueOnce(session);
+    const conversation = new Conversation(create);
+
+    await expect(conversation.current()).rejects.toThrow('attach failed');
+    await expect(conversation.current()).resolves.toBe(session);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('retires a session that finishes attaching after close starts', async () => {
+    const original = fakeSession(['end_turn']);
+    const replacement = fakeSession(['end_turn']);
+    let finish!: (session: ConversationSession) => void;
+    const opening = new Promise<ConversationSession>(resolve => { finish = resolve; });
+    const create = vi.fn().mockReturnValueOnce(opening).mockResolvedValueOnce(replacement);
+    const conversation = new Conversation(create);
+
+    const pending = expect(conversation.current()).rejects.toBeInstanceOf(SessionUnavailableError);
+    const closing = conversation.close();
+    finish(original);
+    await Promise.all([pending, closing]);
+
+    expect(original.close).toHaveBeenCalledOnce();
+    await expect(conversation.current()).resolves.toBe(replacement);
+  });
+
   it('recreates a closed session and retries the prompt once', async () => {
     const closed = fakeSession([new SessionUnavailableError()]);
     const replacement = fakeSession(['end_turn']);

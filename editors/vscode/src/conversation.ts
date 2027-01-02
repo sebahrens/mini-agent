@@ -41,6 +41,7 @@ export class SerialTransitionQueue {
 /** Keeps one ACP session across chat turns and recreates it once if the agent closed it. */
 export class Conversation {
   private session: ConversationSession | undefined;
+  private creating: Promise<ConversationSession> | undefined;
   private prompting = false;
 
   constructor(private readonly createSession: ConversationSessionFactory) {}
@@ -85,25 +86,40 @@ export class Conversation {
     if (this.prompting) { throw new Error('Wait for the current ACP prompt to settle before resuming a saved session.'); }
     this.prompting = true;
     try {
-      if (this.session) { await this.session.close(); }
+      await this.close();
       this.session = session;
     } finally { this.prompting = false; }
   }
 
   async close(): Promise<void> {
     const session = this.session;
-    this.session = undefined;
+    const creating = this.creating;
+    this.invalidate();
     if (session) { await session.close(); }
+    if (creating) { await creating.catch(() => undefined); }
   }
 
   /** Drops routing state after a process exit; no protocol close is possible then. */
   invalidate(): void {
     this.session = undefined;
+    this.creating = undefined;
   }
 
   private async ensureSession(): Promise<ConversationSession> {
-    this.session ??= await this.createSession();
-    return this.session;
+    if (this.session) { return this.session; }
+    if (this.creating) { return this.creating; }
+    const creating = this.createSession().then(async session => {
+      if (this.creating !== creating) {
+        await session.close();
+        throw new SessionUnavailableError();
+      }
+      this.session = session;
+      return session;
+    }).finally(() => {
+      if (this.creating === creating) { this.creating = undefined; }
+    });
+    this.creating = creating;
+    return creating;
   }
 
   private async discardSession(session: ConversationSession): Promise<void> {

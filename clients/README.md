@@ -13,12 +13,14 @@ and a permission callback wired to `can_use_tool` (absent callback, an exception
 
 Tests run against a protocol stand-in (`fake-agent`) so they need neither the binary nor a provider.
 Set `argv` to bypass the generated flags when wrapping the binary.
+`query()` requires a nonblank prompt and raises an error if the process exits before sending a
+`result` record. A `result` with `is_error` set is still yielded to the caller.
 
 ## Agent SDK option mapping
 
 | Claude Agent SDK option | mini-agent client option | Flag |
 |---|---|---|
-| `prompt` | `prompt` | positional prompt after `-p` |
+| `prompt` | `prompt` | positional prompt after `--` |
 | `canUseTool` | `canUseTool` / `can_use_tool` | `can_use_tool` control request |
 | `interrupt()` | `interrupt()` | control `interrupt` |
 | `model` / `setModel` | `model` / `setModel()` | `--model` / control `set_model` (a `[quick_models]` alias) |

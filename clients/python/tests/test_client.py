@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from mini_agent_client import ControlError, Session, build_args  # noqa: E402
+from mini_agent_client import ControlError, Session, build_args, query  # noqa: E402
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_agent.py")
 
@@ -18,10 +18,31 @@ def fake(**kw):
 
 class ClientTests(unittest.TestCase):
     def test_build_args(self):
-        args = build_args(prompt="hi", ask_timeout_secs=5, model="fast")
-        self.assertEqual(args[:2], ["-p", "hi"])
+        args = build_args(prompt="--help", ask_timeout_secs=5, model="fast", extra_args=["--no-session"])
+        self.assertEqual(args[0], "-p")
+        self.assertEqual(args[-3:], ["--no-session", "--", "--help"])
         for flag in ["--input-format", "--stream-json-control", "--stream-json-schema", "--stream-json-ask-timeout", "--model"]:
             self.assertIn(flag, args)
+
+    def test_query_rejects_blank_prompts_before_starting_the_subprocess(self):
+        for prompt in ("", " \n\t"):
+            with self.subTest(prompt=prompt), self.assertRaisesRegex(ValueError, "prompt must not be blank"):
+                list(query(prompt, binary="./missing-mini-agent-test-binary"))
+
+    def test_query_reports_a_premature_exit_after_yielding_preceding_records(self):
+        records = query("hello", binary=sys.executable, argv=[
+            "-c", "import sys; print('{\"type\": \"system\"}'); sys.exit(13)",
+        ])
+        self.assertEqual(next(records), {"type": "system"})
+        with self.assertRaisesRegex(RuntimeError, r"before sending a result \(exit code 13\)"):
+            next(records)
+
+    def test_query_yields_an_application_error_result_from_a_nonzero_exit(self):
+        result = {"type": "result", "is_error": True, "result": "provider error"}
+        records = query("hello", binary=sys.executable, argv=[
+            "-c", f"import sys; print({json.dumps(result)!r}); sys.exit(1)",
+        ])
+        self.assertEqual(list(records), [result])
 
     def test_turn_with_permission_callback(self):
         seen = []

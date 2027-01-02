@@ -31,8 +31,6 @@ def build_args(
     extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     args = ["-p"]
-    if prompt:
-        args.append(prompt)
     args += ["--input-format", "stream-json", "--output", "stream-json", "--stream-json-control"]
     args += ["--stream-json-schema", schema]
     if include_partial_messages:
@@ -47,7 +45,10 @@ def build_args(
         args += ["--permission-mode", permission_mode]
     if continue_session:
         args.append("--continue")
-    return args + list(extra_args or [])
+    args += extra_args or []
+    if prompt:
+        args += ["--", prompt]
+    return args
 
 
 class ControlError(RuntimeError):
@@ -227,5 +228,15 @@ class Session:
 
 def query(prompt: str, binary: str = "mini-agent", **options: Any) -> Iterator[Dict[str, Any]]:
     """Runs one prompt to completion, yielding its records and ending the session."""
-    with Session(binary, prompt=prompt, **options) as session:
-        yield from session.turn()
+    if not prompt.strip():
+        raise ValueError("prompt must not be blank")
+    session = Session(binary, prompt=prompt, **options)
+    try:
+        for record in session.turn():
+            yield record
+            if record["type"] == "result":
+                return
+    finally:
+        exit_code = session.close()
+    status = f"signal {-exit_code}" if exit_code < 0 else f"exit code {exit_code}"
+    raise RuntimeError(f"mini-agent exited before sending a result ({status})")

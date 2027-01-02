@@ -1,17 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { Session, buildArgs, isRecord } from '../src/index.js';
+import { Session, buildArgs, isRecord, query } from '../src/index.js';
 
 const fake = fileURLToPath(new URL('./fake-agent.mjs', import.meta.url));
 const fakeSession = (extra = {}) => new Session({ binary: process.execPath, argv: [fake], ...extra });
 
 test('buildArgs requests the control channel and claude schema', () => {
-  const args = buildArgs({ prompt: 'hi', askTimeoutSecs: 5, model: 'fast' });
-  assert.deepEqual(args.slice(0, 2), ['-p', 'hi']);
+  const args = buildArgs({ prompt: '--help', askTimeoutSecs: 5, model: 'fast', extraArgs: ['--no-session'] });
+  assert.equal(args[0], '-p');
+  assert.deepEqual(args.slice(-3), ['--no-session', '--', '--help']);
   for (const flag of ['--input-format', '--stream-json-control', '--stream-json-schema', '--stream-json-ask-timeout', '--model']) {
     assert.ok(args.includes(flag), flag);
   }
+});
+
+test('query rejects blank prompts before starting the subprocess', async () => {
+  for (const prompt of ['', ' \n\t']) {
+    const records = query({ prompt, options: { binary: './missing-mini-agent-test-binary' } });
+    await assert.rejects(records.next(), /prompt must not be blank/);
+  }
+});
+
+test('query preserves a binary launch failure', async () => {
+  const records = query({ prompt: 'hello', options: { binary: './missing-mini-agent-test-binary' } });
+  await assert.rejects(records.next(), { code: 'ENOENT' });
+});
+
+test('query reports a premature exit after yielding preceding records', async () => {
+  const records = query({ prompt: 'hello', options: {
+    binary: process.execPath,
+    argv: ['-e', `console.log(JSON.stringify({ type: 'system' })); process.exitCode = 13;`],
+  } });
+  assert.deepEqual(await records.next(), { value: { type: 'system' }, done: false });
+  await assert.rejects(records.next(), /before sending a result \(exit code 13\)/);
+});
+
+test('query yields an application error result from a nonzero exit', async () => {
+  const result = { type: 'result', is_error: true, result: 'provider error' };
+  const records = query({ prompt: 'hello', options: {
+    binary: process.execPath,
+    argv: ['-e', `console.log(${JSON.stringify(JSON.stringify(result))}); process.exitCode = 1;`],
+  } });
+  assert.deepEqual(await records.next(), { value: result, done: false });
+  assert.equal((await records.next()).done, true);
 });
 
 test('one turn with a permission ask answered by callback', async () => {

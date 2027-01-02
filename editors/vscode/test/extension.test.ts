@@ -5,10 +5,13 @@ const state = vi.hoisted(() => ({
   gatedFolderPick: vi.fn(),
   showQuickPick: vi.fn(),
   showWarning: vi.fn(),
+  createChatParticipant: vi.fn((_id: string, _handler: (...args: unknown[]) => unknown) => ({ dispose: vi.fn() })),
+  collectReferences: vi.fn(),
   channel: { clear: vi.fn(), appendLine: vi.fn(), show: vi.fn(), dispose: vi.fn() },
   instances: [] as Array<{
     workspaceFolder: unknown;
     start: ReturnType<typeof vi.fn>;
+    prompt: ReturnType<typeof vi.fn>;
     stop: ReturnType<typeof vi.fn>;
     dispose: ReturnType<typeof vi.fn>;
   }>,
@@ -23,6 +26,7 @@ vi.mock('vscode', () => ({
     })),
     onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
     onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
+    registerTextDocumentContentProvider: vi.fn(() => ({ dispose: vi.fn() })),
   },
   window: {
     showWarningMessage: state.showWarning,
@@ -30,12 +34,13 @@ vi.mock('vscode', () => ({
     createOutputChannel: vi.fn(() => state.channel),
     showInformationMessage: vi.fn(),
     showErrorMessage: vi.fn(),
+    registerWebviewViewProvider: vi.fn(() => ({ dispose: vi.fn() })),
   },
   commands: {
     registerCommand: vi.fn(() => ({ dispose: vi.fn() })),
   },
   chat: {
-    createChatParticipant: vi.fn(() => ({ dispose: vi.fn() })),
+    createChatParticipant: state.createChatParticipant,
   },
   Uri: {
     joinPath: vi.fn(() => ({ fsPath: '/bundled/mini-agent' })),
@@ -83,12 +88,20 @@ vi.mock('../src/trust', () => ({
   assertExecutableScope: vi.fn(),
   gatedFolderPick: state.gatedFolderPick,
 }));
+vi.mock('../src/vscodeReferences', () => ({
+  collectReferences: state.collectReferences,
+  collectEditorContext: () => [],
+}));
 vi.mock('../src/session', () => ({
   AgentSession: class AgentSession {
-    readonly start = vi.fn(async () => undefined);
+    private initialized = false;
+    readonly start = vi.fn(async () => { this.initialized = true; });
+    readonly prompt = vi.fn(async () => 'end_turn');
     readonly stop = vi.fn(async () => undefined);
     readonly dispose = vi.fn();
     readonly workspaceFolder: unknown;
+
+    get acceptsImages(): boolean { return this.initialized; }
 
     constructor(_executable: string, folder: unknown) {
       this.workspaceFolder = folder;
@@ -121,6 +134,26 @@ beforeEach(() => {
 });
 
 describe('extension session creation', () => {
+  it('includes an attached image in the first prompt after the agent advertises support', async () => {
+    state.gatedFolderPick.mockResolvedValueOnce(folder);
+    state.collectReferences.mockResolvedValueOnce([
+      { kind: 'image', mimeType: 'image/png', bytes: Uint8Array.of(1, 2, 3), name: 'screenshot.png' },
+    ]);
+    const extension = await import('../src/extension');
+    extension.activate(context);
+    const chat = state.createChatParticipant.mock.lastCall![1];
+    const response = { progress: vi.fn(), markdown: vi.fn() };
+    const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: vi.fn() }) };
+
+    await chat({ prompt: 'What does the screenshot show?' }, {}, response, token);
+
+    expect(state.instances[0]?.prompt).toHaveBeenCalledWith([
+      { type: 'text', text: 'What does the screenshot show?' },
+      { type: 'image', mimeType: 'image/png', data: 'AQID' },
+    ], expect.any(Function), expect.any(AbortSignal));
+    expect(response.markdown).not.toHaveBeenCalled();
+  });
+
   it('shares one creation between a chat request and the start command', async () => {
     const pick = deferred<typeof folder>();
     state.gatedFolderPick.mockReturnValueOnce(pick.promise);

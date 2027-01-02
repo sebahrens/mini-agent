@@ -190,6 +190,7 @@ function registerChatParticipant(context: vscode.ExtensionContext): vscode.ChatP
           promptText = checked;
         }
         response.progress('Connecting to Mini Agent…');
+        await active.start();
         const references = [
           ...await collectReferences(request, request.command === 'selection'),
           ...collectEditorContext(request.command === 'selection'),
@@ -244,6 +245,7 @@ function registerChatView(context: vscode.ExtensionContext): vscode.Disposable {
         runPrompt: async (text, onUpdate, signal) => {
           const active = await ensureSession(context);
           if (!active) { throw new Error('Mini Agent requires a trusted local workspace folder.'); }
+          await active.start();
           const built = await buildPromptBlocks({
             text,
             references: collectEditorContext(false),
