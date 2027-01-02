@@ -107,8 +107,8 @@ version = "1.10.1"
 version = "2.1.6"
 optional = true
 
-[dependencies.eventsource-stream]
-version = "0.2.3"
+[dependencies.eventsource-stream2]
+version = "=0.4.0"
 
 [dependencies.fastrand]
 version = "2.3.0"

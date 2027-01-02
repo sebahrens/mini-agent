@@ -10,8 +10,8 @@ use crate::{
     wasm_compat::{WasmCompatSend, WasmCompatSendStream},
 };
 use bytes::Bytes;
-use eventsource_stream::{Event as MessageEvent, EventStreamError, Eventsource};
-use futures::Stream;
+use eventsource_stream2::{Event as MessageEvent, EventStreamError, Eventsource};
+use futures::{Stream, StreamExt};
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32")))]
 use futures::{future::BoxFuture, stream::BoxStream};
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
@@ -38,6 +38,49 @@ type ResponseFuture = LocalBoxFuture<'static, Result<Response<BoxedStream>, supe
 type EventStream = BoxStream<'static, Result<MessageEvent, EventStreamError<super::Error>>>;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 type EventStream = LocalBoxStream<'static, Result<MessageEvent, EventStreamError<super::Error>>>;
+
+// eventsource-stream2 recognizes a BOM only in the first nonempty chunk.
+// Hold at most two undecided bytes so a split BOM cannot hide the first field.
+fn coalesce_bom(mut body: BoxedStream) -> impl Stream<Item = StreamResult<Bytes>> {
+    async_stream::stream! {
+        const BOM: &[u8] = b"\xef\xbb\xbf";
+        let mut prefix = Vec::new();
+        let mut started = false;
+        while let Some(item) = body.next().await {
+            if started {
+                yield item;
+                continue;
+            }
+            let chunk = match item {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    yield Err(error);
+                    return;
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            if prefix.is_empty() && (chunk.len() >= BOM.len() || !BOM.starts_with(&chunk)) {
+                started = true;
+                yield Ok(chunk);
+                continue;
+            }
+            let take = (BOM.len() - prefix.len()).min(chunk.len());
+            prefix.extend_from_slice(&chunk[..take]);
+            if prefix.len() == BOM.len() || !BOM.starts_with(&prefix) {
+                started = true;
+                yield Ok(Bytes::from(std::mem::take(&mut prefix)));
+                if take < chunk.len() {
+                    yield Ok(chunk.slice(take..));
+                }
+            }
+        }
+        if !prefix.is_empty() {
+            yield Ok(Bytes::from(prefix));
+        }
+    }
+}
 
 pin_project! {
     /// Internal state variants for the SSE state machine.
@@ -179,7 +222,8 @@ where
                             match check_response(response, *this.allow_missing_content_type) {
                                 Ok(response) => {
                                     // Transition: Connecting -> Open
-                                    let mut event_stream = response.into_body().eventsource();
+                                    let mut event_stream =
+                                        coalesce_bom(response.into_body()).eventsource();
                                     if let Some(id) = &this.last_event_id {
                                         event_stream.set_last_event_id(id.clone());
                                     }
@@ -223,7 +267,8 @@ where
                             match check_response(response, *this.allow_missing_content_type) {
                                 Ok(response) => {
                                     // Transition: Reconnecting -> Open (retry cycle complete)
-                                    let mut event_stream = response.into_body().eventsource();
+                                    let mut event_stream =
+                                        coalesce_bom(response.into_body()).eventsource();
                                     if let Some(id) = &this.last_event_id {
                                         event_stream.set_last_event_id(id.clone());
                                     }
@@ -272,7 +317,18 @@ where
                             }
                             return Poll::Ready(Some(Ok(Event::Message(event))));
                         }
-                        Poll::Ready(Some(Err(EventStreamError::Transport(err)))) => {
+                        Poll::Ready(Some(Err(error))) => {
+                            // Invalid UTF-8 remains buffered in the decoder. Polling the
+                            // same event again would spin without advancing the stream.
+                            if let Some(utf8) = error.as_utf8() {
+                                this.state.set(SourceState::Closed);
+                                return Poll::Ready(Some(Err(super::Error::Instance(Box::new(
+                                    *utf8,
+                                )))));
+                            }
+                            let err = error
+                                .into_transport()
+                                .expect("non-UTF8 SSE error is a transport error");
                             // Connection error while open - start fresh retry cycle
                             if let Some(delay_duration) = this.retry_policy.retry(&err, None) {
                                 // Transition: Open -> WaitingToRetry
@@ -286,14 +342,6 @@ where
                                 this.state.set(SourceState::Closed);
                                 return Poll::Ready(Some(Err(err)));
                             }
-                        }
-                        Poll::Ready(Some(Err(EventStreamError::Parser(_)))) => {
-                            // Parser errors are recoverable - continue polling
-                            continue;
-                        }
-                        Poll::Ready(Some(Err(EventStreamError::Utf8(_)))) => {
-                            // UTF-8 errors are recoverable - continue polling
-                            continue;
                         }
                         Poll::Ready(None) => {
                             // Transition: Open -> Closed

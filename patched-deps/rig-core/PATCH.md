@@ -1,7 +1,7 @@
 # mini-agent Rig 0.40 bounded application backports
 
 This tree is the crates.io `rig-core` 0.40.0 archive, SHA-256
-`d8731dd5532b3a12ce1613af73073fb2051ef750f50c504778c21d55ae933cac`, with `src/http_client/mod.rs`, `src/providers/openrouter/completion.rs`, and the native Anthropic `completion.rs`/`streaming.rs` changed in the upstream source. The normalized
+`d8731dd5532b3a12ce1613af73073fb2051ef750f50c504778c21d55ae933cac`, with `src/http_client/mod.rs`, `src/http_client/sse.rs`, `src/providers/openrouter/completion.rs`, and the native Anthropic `completion.rs`/`streaming.rs` changed in the upstream source. The normalized
 `Cargo.toml` additionally declares an empty `[workspace]` so direct SDK tooling stays
 independent of ancestor workspaces; `Cargo.toml.orig` remains byte-for-byte upstream.
 The upstream license, authors, original manifest, and
@@ -481,3 +481,11 @@ The crates.io archive omits the PDF and EPUB loader fixtures. To run those
 standalone tests, provide `dummy.epub`, `dummy.pdf`, `file-id-verifiers.pdf`
 and `pages.pdf` under the repository's `tests/data/` from the upstream
 `tests/data/` at the revision in `.cargo_vcs_info.json`.
+
+## Streaming decoder (mini-agent-9vgaw)
+
+The normalized manifest replaces `eventsource-stream` 0.2.3 (RUSTSEC-2026-0733)
+with `eventsource-stream2` 0.4.0. Both initial and reconnected responses
+coalesce a leading UTF-8 byte order mark split across network chunks. Invalid
+UTF-8 closes the stream with an error because polling the same buffered line
+cannot advance. Transport errors keep the existing retry policy.

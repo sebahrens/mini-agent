@@ -969,10 +969,118 @@ pub(crate) mod tests {
     use super::*;
     use futures::StreamExt;
     use rig::client::CompletionClient;
+    use rig::http_client::sse::{BoxedStream, Event, GenericEventSource};
     use rig::streaming::StreamingChat;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Clone)]
+    struct SseChunks(&'static [&'static [u8]]);
+
+    impl HttpClientExt for SseChunks {
+        fn send<T, U>(
+            &self,
+            _request: Request<T>,
+        ) -> impl std::future::Future<Output = http_client::Result<Response<LazyBody<U>>>> + Send + 'static
+        where
+            T: Into<Bytes> + Send,
+            U: From<Bytes> + Send + 'static,
+        {
+            std::future::ready(Err(http_client::Error::StreamEnded))
+        }
+
+        fn send_multipart<U>(
+            &self,
+            _request: Request<MultipartForm>,
+        ) -> impl std::future::Future<Output = http_client::Result<Response<LazyBody<U>>>> + Send + 'static
+        where
+            U: From<Bytes> + Send + 'static,
+        {
+            std::future::ready(Err(http_client::Error::StreamEnded))
+        }
+
+        fn send_streaming<T>(
+            &self,
+            _request: Request<T>,
+        ) -> impl std::future::Future<Output = http_client::Result<http_client::StreamingResponse>> + Send
+        where
+            T: Into<Bytes> + Send,
+        {
+            let chunks = self
+                .0
+                .iter()
+                .copied()
+                .map(|chunk| Ok(Bytes::from_static(chunk)));
+            let body: BoxedStream = Box::pin(futures::stream::iter(chunks));
+            std::future::ready(
+                Response::builder()
+                    .header(http::header::CONTENT_TYPE, "text/event-stream")
+                    .body(body)
+                    .map_err(http_client::Error::Protocol),
+            )
+        }
+    }
+
+    fn sse_events(
+        chunks: &'static [&'static [u8]],
+    ) -> impl futures::Stream<Item = http_client::Result<Event>> + Unpin {
+        Box::pin(GenericEventSource::new(
+            SseChunks(chunks),
+            Request::new(Bytes::new()),
+        ))
+    }
+
+    #[test]
+    fn sse_byte_stream_preserves_the_first_event_after_a_whole_or_split_bom() {
+        use futures::FutureExt;
+
+        let cases: &[&[&[u8]]] = &[
+            &[b"\xef\xbb\xbfdata: first\n\ndata: second\n\n"],
+            &[
+                b"",
+                b"\xef",
+                b"\xbb",
+                b"\xbfdata: first\n\n",
+                b"data: second\n\n",
+            ],
+        ];
+        for chunks in cases {
+            let mut events = sse_events(chunks);
+            assert!(matches!(
+                events.next().now_or_never(),
+                Some(Some(Ok(Event::Open)))
+            ));
+            for expected in ["first", "second"] {
+                let Some(Some(Ok(Event::Message(message)))) = events.next().now_or_never() else {
+                    panic!("expected SSE message {expected}");
+                };
+                assert_eq!(message.data, expected);
+            }
+            assert!(matches!(events.next().now_or_never(), Some(None)));
+        }
+    }
+
+    #[test]
+    fn sse_byte_stream_reports_malformed_utf8_and_closes() {
+        use futures::FutureExt;
+
+        let mut events = sse_events(&[b"data: first\n\n", b"data: \xff\n\n"]);
+        assert!(matches!(
+            events.next().now_or_never(),
+            Some(Some(Ok(Event::Open)))
+        ));
+        let Some(Some(Ok(Event::Message(message)))) = events.next().now_or_never() else {
+            panic!("expected the valid event before the malformed bytes");
+        };
+        assert_eq!(message.data, "first");
+        let Some(Some(Err(http_client::Error::Instance(error)))) = events.next().now_or_never()
+        else {
+            panic!("malformed UTF-8 must surface as a stream error");
+        };
+        assert!(error.to_string().to_ascii_lowercase().contains("utf-8"));
+        assert!(matches!(events.next().now_or_never(), Some(None)));
+    }
 
     #[test]
     fn private_error_text_lifts_only_closed_codes_and_blames_the_right_cause() {

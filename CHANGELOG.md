@@ -8,6 +8,11 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [1.13.1] - 2027-01-02
 
+### Security
+
+- Replaced the provider event-stream decoder affected by RUSTSEC-2026-0733. Streams starting with a UTF-8 byte order mark now retain the first event even when the mark spans network chunks.
+- Updated the VS Code extension’s build dependencies to clear npm audit findings.
+
 ### Fixed
 
 - JavaScript `call_tool` no longer waits on its own script until the step times out. Nested calls keep the script's exclusive access through hooks and permission prompts. Scripts can poll, wait for and list background jobs. They cannot stop jobs or send terminal input.
