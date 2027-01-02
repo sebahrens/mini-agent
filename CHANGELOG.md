@@ -6,6 +6,18 @@ Notable changes to mini-agent are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.13.1] - 2027-01-02
+
+### Fixed
+
+- JavaScript `call_tool` no longer waits on its own script until the step times out. Nested calls keep the script's exclusive access through hooks and permission prompts. Scripts can poll, wait for and list background jobs. They cannot stop jobs or send terminal input.
+- Saving YAML or JSON settings preserves unrelated nested keys. A deferred session save no longer discards the following turn's recovery journal. Rule path patterns preserve commas inside glob character classes.
+- Typing during a share or unshare request no longer cancels it. A delayed reply cannot overwrite another session's share ID. New forks start unshared. Wrapping and clipping keep joined emoji intact.
+- Grep recognizes first-line matches in files with a UTF-8 byte order mark. File searches report incomplete results when directories cannot be read. Files written with a UTF-8 byte order mark can be overwritten without an extra read.
+- Short shell output limits preserve exit status and sandbox warnings.
+- A stalled error response body no longer indefinitely delays provider retries. The client retains the HTTP status and retry hint. `/cost` stops warning about a low balance when its provider reset time passes.
+- Python and TypeScript clients treat leading dashes in prompts as text, reject blank queries and report premature exit before a result. VS Code checks attachment support before sending the first prompt and shares ACP session creation between chat and command discovery.
+
 ## [1.13.0] - 2026-12-28
 
 ### Added
@@ -2894,7 +2906,8 @@ as 1.9.3; all of its changes ship in 1.9.4.
 
 Thanks to sebahrens and platon2001 for the release work.
 
-[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.13.0...HEAD
+[Unreleased]: https://github.com/sebahrens/mini-agent/compare/v1.13.1...HEAD
+[1.13.1]: https://github.com/sebahrens/mini-agent/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/sebahrens/mini-agent/compare/v1.12.6...v1.13.0
 [1.12.6]: https://github.com/sebahrens/mini-agent/compare/v1.12.5...v1.12.6
 [1.12.5]: https://github.com/sebahrens/mini-agent/compare/v1.12.4...v1.12.5
