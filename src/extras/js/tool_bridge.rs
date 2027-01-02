@@ -82,6 +82,11 @@ impl ToolBridge {
     }
 }
 
+tokio::task_local! {
+    // Covers the entire inline server call, including hooks that replace arguments.
+    pub(crate) static SCRIPT_TOOL_CALL: ();
+}
+
 /// Invoker over the real tool server.
 pub(crate) struct ServerToolInvoker {
     server: WeakToolServerHandle,
@@ -126,8 +131,8 @@ impl ToolInvoker for ServerToolInvoker {
     fn invoke<'a>(&'a self, name: &'a str, arguments_json: &'a str) -> ToolInvokeFuture<'a> {
         Box::pin(async move {
             let server = self.server.upgrade().ok_or(ToolInvokeFailure::Retired)?;
-            server
-                .call_tool(name, arguments_json)
+            SCRIPT_TOOL_CALL
+                .scope((), server.call_tool(name, arguments_json))
                 .await
                 .map_err(|error| ToolInvokeFailure::Failed(error.to_string()))
         })
@@ -137,6 +142,42 @@ impl ToolInvoker for ServerToolInvoker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn script_tool_call_checks_effective_job_action_at_execution() {
+        use crate::agent::tools::JobStatusTool;
+        use crate::sandbox::Sandbox;
+        use rig::tool::server::ToolServer;
+
+        let server = ToolServer::new().run();
+        server
+            .add_tool(JobStatusTool::new(Sandbox::new(false, "bwrap"), None))
+            .await
+            .unwrap();
+        let invoker = ServerToolInvoker::new(server.downgrade(), ["job_status".into()], []);
+        // Simulate effective arguments after a hook replaced an allowed request.
+        for action in ["stop", "input"] {
+            let args = serde_json::json!({"action":action}).to_string();
+            let error = invoker.invoke("job_status", &args).await.unwrap_err();
+            assert!(
+                matches!(error, ToolInvokeFailure::Failed(ref message) if message.contains("Scripts can only poll")),
+                "{error:?}"
+            );
+            let direct = server.call_tool("job_status", &args).await.unwrap_err();
+            let expected = if action == "stop" {
+                "requires an id"
+            } else {
+                "input (or keys) is required"
+            };
+            assert!(direct.to_string().contains(expected), "{direct}");
+        }
+        assert!(
+            invoker
+                .invoke("job_status", r#"{"action":"list"}"#)
+                .await
+                .is_ok()
+        );
+    }
 
     #[test]
     fn the_callable_set_never_contains_a_mutating_or_interactive_tool() {

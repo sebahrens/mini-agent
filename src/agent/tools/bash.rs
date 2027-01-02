@@ -1127,10 +1127,9 @@ impl ShellTool {
     }
 
     /// The model-visible text of a command that ran to completion. Shared by
-    /// the foreground and auto-background paths so the two cannot drift: pty
-    /// normalisation, the escaped-descendants status, the termination line,
-    /// sandbox coaching, line capping with its spill log, the log footer and
-    /// the empty-success placeholder always apply in this order.
+    /// the foreground and auto-background paths. The line cap and its spill
+    /// log apply to captured command output, leaving status and sandbox notes
+    /// visible even with a tiny cap.
     fn render_completed(&self, transcript: OutputTranscript, done: CompletedCommand) -> String {
         fn ensure_newline(result: &mut String) {
             if !result.is_empty() && !result.ends_with('\n') {
@@ -1142,6 +1141,10 @@ impl ShellTool {
             // The log file keeps the raw bytes.
             result = normalize_terminal_output(&result);
         }
+        let sandbox_note =
+            sandbox_failure_note(&self.sandbox, self.allow_escalation, done.failed, &result);
+        let transcript = self.spill_line_capped_output(transcript, &result);
+        let mut result = bound_output_lines(result, self.max_output_lines, &transcript);
         if done.descendants_escaped {
             ensure_newline(&mut result);
             result.push_str(
@@ -1152,9 +1155,7 @@ impl ShellTool {
             ensure_newline(&mut result);
             result.push_str(&termination);
         }
-        if let Some(note) =
-            sandbox_failure_note(&self.sandbox, self.allow_escalation, done.failed, &result)
-        {
+        if let Some(note) = sandbox_note {
             ensure_newline(&mut result);
             result.push_str(&note);
         }
@@ -1162,8 +1163,6 @@ impl ShellTool {
             ensure_newline(&mut result);
             result.push_str(&note);
         }
-        let transcript = self.spill_line_capped_output(transcript, &result);
-        let mut result = bound_output_lines(result, self.max_output_lines, &transcript);
         push_log_footer(&mut result, &transcript);
         if result.is_empty() && done.clean_exit {
             result = SUCCESS_NO_OUTPUT.to_string();
@@ -1622,6 +1621,17 @@ impl Tool for JobStatusTool {
 
 impl JobStatusTool {
     async fn call_inner(&self, args: JobStatusArgs) -> Result<String, ToolError> {
+        // A PreToolUse rewrite can change the action after the broker validated it.
+        #[cfg(feature = "js")]
+        if !args.action.allowed_in_script()
+            && crate::extras::js::tool_bridge::SCRIPT_TOOL_CALL
+                .try_with(|()| ())
+                .is_ok()
+        {
+            return Err(ToolError::Msg(
+                "Scripts can only poll, wait for or list jobs".into(),
+            ));
+        }
         if let Some(timeout) = args.timeout_ms
             && (args.action != JobAction::Wait
                 || !(1..=MAX_BACKGROUND_JOB_WAIT_MILLIS).contains(&timeout))
@@ -4693,6 +4703,33 @@ mod tests {
             .unwrap();
 
         assert!(output.ends_with("Exit code: 9"), "{output}");
+    }
+
+    #[test]
+    fn tiny_shell_line_cap_preserves_exit_and_cleanup_status_with_sandbox_notes() {
+        let tool = ShellTool::new(None, None, Sandbox::new(true, "bwrap"), Some(1));
+        let bytes = b"one\ntwo\nOperation not permitted\n".to_vec();
+        let transcript = OutputTranscript {
+            total_bytes: bytes.len() as u64,
+            parts: vec![TranscriptPart::Output(OutputChannel::Merged, bytes)],
+            ..Default::default()
+        };
+        let output = tool.render_completed(
+            transcript,
+            CompletedCommand {
+                pty: false,
+                descendants_escaped: true,
+                termination: Some("Exit code: 9".into()),
+                failed: true,
+                clean_exit: false,
+                net_mark: 0,
+            },
+        );
+        assert!(output.contains("2 lines omitted"), "{output}");
+        assert!(output.contains("Operation not permitted"), "{output}");
+        assert!(output.contains("[status: descendants_escaped;"), "{output}");
+        assert!(output.contains("Exit code: 9"), "{output}");
+        assert!(output.contains("[sandbox: profile"), "{output}");
     }
 
     #[cfg(unix)]

@@ -582,9 +582,10 @@ impl WriteTool {
             // The model supplied exactly these bytes, so it has "seen" the
             // file: a following overwrite needs no read. A formatter rewrite
             // or an editor-held (client) write invalidates that knowledge.
+            let (authored_text, _) = super::text_encoding::strip_utf8_bom(args.content.as_bytes());
             if unformatted
                 && !client_written
-                && let Ok((crc, lines)) = full_text_fingerprint(args.content.as_bytes())
+                && let Ok((crc, lines)) = full_text_fingerprint(authored_text)
             {
                 let reopened = {
                     let workspace = std::sync::Arc::clone(workspace);
@@ -1039,6 +1040,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(temp.path().join("own.txt")).unwrap(),
             "four\nfive\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_authored_utf8_bom_file_can_be_overwritten_without_a_read() {
+        let temp = TempDir::new("write-own-bom-overwrite");
+        let write = WriteTool::new_with_tracker(None, None, None, ReadTracker::new(true))
+            .with_workspace(temp.path());
+        write
+            .call(WriteArgs {
+                path: "own.txt".into(),
+                content: "\u{feff}one\n".into(),
+                overwrite: false,
+            })
+            .await
+            .unwrap();
+        write.call(wr("own.txt", "\u{feff}two\n")).await.unwrap();
+        write.call(wr("own.txt", "three\n")).await.unwrap();
+        write.call(wr("own.txt", "four\n")).await.unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join("own.txt")).unwrap(),
+            b"\xef\xbb\xbffour\n"
         );
     }
 

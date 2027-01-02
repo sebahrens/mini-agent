@@ -1099,6 +1099,13 @@ pub enum JobAction {
     Input,
 }
 
+#[cfg(feature = "js")]
+impl JobAction {
+    pub(crate) fn allowed_in_script(self) -> bool {
+        matches!(self, Self::Poll | Self::Wait | Self::List)
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobStatusArgs {

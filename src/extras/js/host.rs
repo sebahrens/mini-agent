@@ -4316,9 +4316,37 @@ fn validate_call_tool_request(name: &str, arguments_json: &str) -> Result<(), Ho
     if arguments_json.len() > CALL_TOOL_ARGUMENTS_MAX_BYTES {
         return Err(HostEffectError::OutputLimit);
     }
-    match serde_json::from_str::<serde_json::Value>(arguments_json) {
-        Ok(serde_json::Value::Object(_)) => Ok(()),
-        _ => Err(HostEffectError::InvalidTarget),
+    let Ok(serde_json::Value::Object(mut args)) = serde_json::from_str(arguments_json) else {
+        return Err(HostEffectError::InvalidTarget);
+    };
+    // Leave ordinary argument errors to the tool and its hooks. The typed
+    // tool checks again after any rewrite, before touching the job registry.
+    if name == "job_status"
+        && let Some(action) = args.remove("action")
+        && let Ok(action) = serde_json::from_value::<crate::agent::tools::JobAction>(action)
+        && !action.allowed_in_script()
+    {
+        return Err(HostEffectError::TargetDenied);
+    }
+    Ok(())
+}
+
+#[test]
+fn call_tool_job_status_only_accepts_inspection() {
+    for action in ["stop", "input"] {
+        let args = serde_json::json!({"action":action}).to_string();
+        assert_eq!(
+            validate_call_tool_request("job_status", &args),
+            Err(HostEffectError::TargetDenied)
+        );
+    }
+    for args in [
+        "{}",
+        r#"{"action":"poll"}"#,
+        r#"{"action":"wait"}"#,
+        r#"{"action":"list"}"#,
+    ] {
+        assert_eq!(validate_call_tool_request("job_status", args), Ok(()));
     }
 }
 
@@ -5043,7 +5071,6 @@ impl ParentEffectService for ParentHostEffectService {
                 name,
                 arguments_json,
             } => {
-                validate_call_tool_request(name, arguments_json)?;
                 match self
                     .call_tool
                     .as_ref()
@@ -5053,6 +5080,7 @@ impl ParentEffectService for ParentHostEffectService {
                     Some(ToolAccess::NotReadOnly) => return Err(HostEffectError::TargetDenied),
                     Some(ToolAccess::Allowed) | None => {}
                 }
+                validate_call_tool_request(name, arguments_json)?;
                 self.validated = Some(PreparedParentEffect::CallTool {
                     name: name.clone(),
                     arguments_json: arguments_json.clone(),

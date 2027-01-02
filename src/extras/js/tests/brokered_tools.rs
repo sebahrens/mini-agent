@@ -4,7 +4,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rig::tool::Tool;
+use rig::tool::server::ToolServer;
+use rig::tool::{Tool, ToolCallExtensions, ToolSet};
 
 use super::TestTempDir;
 use crate::extras::js::audit::EffectAudit;
@@ -12,7 +13,7 @@ use crate::extras::js::host::AllowConfig;
 use crate::extras::js::supervisor::JsWorkerSupervisor;
 use crate::extras::js::tool::{JsArgs, JsTool};
 use crate::extras::js::tool_bridge::{
-    ToolAccess, ToolBridge, ToolInvokeFailure, ToolInvokeFuture, ToolInvoker,
+    ServerToolInvoker, ToolAccess, ToolBridge, ToolInvokeFailure, ToolInvokeFuture, ToolInvoker,
 };
 use crate::sandbox::Sandbox;
 use crate::sandbox::worker::TestWorkerLauncher;
@@ -225,54 +226,53 @@ async fn call_tool_is_absent_without_a_bridge_and_fails_closed_before_one_is_bou
     assert!(unbound.description().contains("`call_tool(name: string"));
 }
 
+struct ServerProbe(&'static str);
+
+#[derive(serde::Deserialize)]
+struct ServerProbeArgs {
+    pattern: String,
+}
+
+impl Tool for ServerProbe {
+    const NAME: &'static str = "probe";
+    type Error = crate::agent::tools::ToolError;
+    type Args = ServerProbeArgs;
+    type Output = String;
+
+    fn name(&self) -> String {
+        self.0.into()
+    }
+
+    fn description(&self) -> String {
+        "probe".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    async fn call(&self, args: ServerProbeArgs) -> Result<String, Self::Error> {
+        Ok(format!("{}:{}", self.0, args.pattern))
+    }
+}
+
 #[tokio::test]
 async fn call_tool_goes_through_the_real_tool_server() {
-    use rig::tool::server::ToolServer;
-
-    #[derive(Clone)]
-    struct Probe(&'static str);
-
-    #[derive(serde::Deserialize)]
-    struct ProbeArgs {
-        pattern: String,
-    }
-
-    impl Tool for Probe {
-        const NAME: &'static str = "grep";
-        type Error = crate::agent::tools::ToolError;
-        type Args = ProbeArgs;
-        type Output = String;
-
-        fn description(&self) -> String {
-            "probe".into()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-
-        async fn call(&self, args: ProbeArgs) -> Result<String, Self::Error> {
-            Ok(format!("{}:{}", self.0, args.pattern))
-        }
-    }
-
     let handle = ToolServer::new().run();
-    handle.add_tool(Probe("server")).await.unwrap();
+    handle.add_tool(ServerProbe("grep")).await.unwrap();
     let bridge = ToolBridge::default();
     bridge
-        .bind(Arc::new(
-            crate::extras::js::tool_bridge::ServerToolInvoker::new(
-                handle.downgrade(),
-                ["grep".to_string(), "edit".to_string()],
-                ["tracker_search".to_string()],
-            ),
-        ))
+        .bind(Arc::new(ServerToolInvoker::new(
+            handle.downgrade(),
+            ["grep".to_string(), "edit".to_string()],
+            ["tracker_search".to_string()],
+        )))
         .unwrap();
     let dir = TestTempDir::new("js-call-tool-server");
     let (tool, _audit) = tool_with_bridge(&dir, Some(bridge));
     assert_eq!(
         run(&tool, "call_tool('grep', {pattern: 'needle'}).text").await,
-        "server:needle"
+        "grep:needle"
     );
     assert_eq!(
         run(
@@ -293,6 +293,52 @@ async fn call_tool_goes_through_the_real_tool_server() {
         "backend_failure",
         "a retired tool server fails closed"
     );
+}
+
+async fn assert_call_tool_reuses_js_lane(name: &'static str) {
+    let dir = TestTempDir::new("js-call-tool-lane");
+    let bridge = ToolBridge::default();
+    let (tool, _audit) = tool_with_bridge(&dir, Some(bridge.clone()));
+    let tools = crate::agent::tools::concurrency::bind(vec![
+        Box::new(tool.with_step_timeout_secs(5)),
+        Box::new(ServerProbe(name)),
+    ]);
+    let handle = ToolServer::new().run();
+    handle
+        .append_toolset(ToolSet::from_tools_boxed(tools))
+        .await
+        .unwrap();
+    bridge
+        .bind(Arc::new(ServerToolInvoker::new(
+            handle.downgrade(),
+            [JsTool::NAME.to_owned(), name.to_owned()],
+            [],
+        )))
+        .unwrap();
+
+    let args = serde_json::json!({
+        "code": format!("const r = call_tool('{name}', {{pattern: 'needle'}}); JSON.stringify([r.ok, r.text])"),
+    });
+    let out = handle
+        .call_tool_structured(
+            JsTool::NAME,
+            &args.to_string(),
+            &ToolCallExtensions::default(),
+        )
+        .await;
+    assert_eq!(out.model_output(), format!(r#"[true,"{name}:needle"]"#));
+}
+
+#[tokio::test]
+async fn call_tool_reuses_js_lane_for_shared_tool() {
+    assert_call_tool_reuses_js_lane("grep").await;
+}
+
+#[tokio::test]
+async fn call_tool_reuses_js_lane_for_exclusive_tool() {
+    // The JS bridge permits diagnostics, which still takes the exclusive lane
+    // when called directly because it updates the shared language-server state.
+    assert_call_tool_reuses_js_lane("lsp_diagnostics").await;
 }
 
 #[cfg(unix)]

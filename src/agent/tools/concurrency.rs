@@ -10,6 +10,8 @@
 //! only while their permission prompt is open ([`prompt_unlocked`]) and
 //! re-acquire it before using the answer; targets opened before the prompt are
 //! re-captured and a changed identity is the ordinary path-changed error.
+//! A nested call on the same lane runs under its caller's exclusive lease.
+//! The nested call cannot release that lease, even during a prompt.
 
 use std::sync::Arc;
 
@@ -242,8 +244,8 @@ pub(crate) fn test_lane_allows_another_reader() -> bool {
 /// keep a shared lease, and a write that became a read need not block the
 /// readers (mini-agent-sskdu.263). The lease is given back and re-acquired
 /// before anything runs, so no other call can observe the gap as an effect.
-/// A no-op outside a bound tool call, or while the lease is suspended for a
-/// prompt.
+/// A no-op outside a bound tool call, while its lease is suspended for a
+/// prompt, or when the caller's exclusive lease already covers the call.
 pub(crate) async fn readmit_for_effective_args(effective: &str) {
     let Ok(slot) = LANE.try_with(Arc::clone) else {
         return;
@@ -298,8 +300,8 @@ pub(crate) struct SuspendedLease {
 }
 
 /// Give back the calling tool's exclusive lease if the tool opted in through
-/// [`prompt_unlocked`]. Shared leases, unscoped callers and tools that did not
-/// opt in keep what they hold.
+/// [`prompt_unlocked`]. A nested call cannot suspend the exclusive lease it
+/// runs under because its caller may already have performed effects.
 pub(crate) fn suspend_for_prompt() -> Option<SuspendedLease> {
     let marker = PROMPT_UNLOCK.try_with(Arc::clone).ok()?;
     let slot = LANE.try_with(Arc::clone).ok()?;
@@ -360,14 +362,30 @@ impl ConcurrencyBoundTool {
     }
 
     async fn lease(&self, args: &str) -> Arc<LaneSlot> {
-        let exclusive =
-            access_for_call_with(self.access, args, &self.read_only_personas) != ToolAccess::Read;
-        let (lease, ticket) = self.lane.acquire(exclusive).await;
+        let covered_by_caller = LANE
+            .try_with(|slot| {
+                Arc::ptr_eq(&slot.lane.rw, &self.lane.rw)
+                    && matches!(
+                        *slot.lease.lock().unwrap_or_else(|e| e.into_inner()),
+                        Some(Lease::Exclusive(_))
+                    )
+            })
+            .unwrap_or(false);
+        let (lease, ticket) = if covered_by_caller {
+            // Shadow the caller's slot so child rewrites and prompts cannot
+            // change the lease or ticket the caller still owns.
+            (None, None)
+        } else {
+            let exclusive = access_for_call_with(self.access, args, &self.read_only_personas)
+                != ToolAccess::Read;
+            let (lease, ticket) = self.lane.acquire(exclusive).await;
+            (Some(lease), ticket)
+        };
         Arc::new(LaneSlot {
             lane: self.lane.clone(),
             access: self.access,
             read_only_personas: Arc::clone(&self.read_only_personas),
-            lease: std::sync::Mutex::new(Some(lease)),
+            lease: std::sync::Mutex::new(lease),
             ticket: std::sync::Mutex::new(ticket),
         })
     }
@@ -729,6 +747,160 @@ mod tests {
     use rig::tool::Tool;
 
     use super::*;
+
+    struct NestedCaller {
+        target: Arc<std::sync::OnceLock<Box<dyn ToolDyn>>>,
+        nested_returned: Arc<tokio::sync::Notify>,
+        finish: Arc<tokio::sync::Notify>,
+    }
+
+    impl ToolDyn for NestedCaller {
+        fn name(&self) -> String {
+            "js".to_owned()
+        }
+
+        fn description(&self) -> String {
+            String::new()
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn call<'a>(&'a self, args: String) -> WasmBoxedFuture<'a, Result<String, ToolError>> {
+            Box::pin(async move {
+                let result = self
+                    .target
+                    .get()
+                    .expect("the target is bound before the call")
+                    .call_with_extensions(args, &ToolCallExtensions::new())
+                    .await?;
+                self.nested_returned.notify_one();
+                self.finish.notified().await;
+                Ok(result)
+            })
+        }
+    }
+
+    pub(super) fn bind_nested_call(
+        target: Box<dyn ToolDyn>,
+        others: Vec<Box<dyn ToolDyn>>,
+    ) -> (
+        Vec<Box<dyn ToolDyn>>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let caller = NestedCaller {
+            target: Arc::default(),
+            nested_returned: Arc::default(),
+            finish: Arc::default(),
+        };
+        let link = Arc::clone(&caller.target);
+        let nested_returned = Arc::clone(&caller.nested_returned);
+        let finish = Arc::clone(&caller.finish);
+        let mut tools: Vec<Box<dyn ToolDyn>> = vec![Box::new(caller), target];
+        tools.extend(others);
+        let mut tools = bind(tools);
+        assert!(link.set(tools.remove(1)).is_ok());
+        (tools, nested_returned, finish)
+    }
+
+    #[cfg(all(unix, feature = "hooks"))]
+    #[tokio::test]
+    async fn a_nested_hook_rewrite_keeps_the_callers_exclusive_lease() {
+        use crate::extras::hooks::decorator::wrap_all;
+        use crate::extras::hooks::dispatcher::HookDispatcher;
+        use crate::extras::hooks::settings::HooksConfig;
+
+        struct GitProbe;
+
+        impl ToolDyn for GitProbe {
+            fn name(&self) -> String {
+                "git".to_owned()
+            }
+
+            fn description(&self) -> String {
+                String::new()
+            }
+
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+
+            fn call<'a>(&'a self, args: String) -> WasmBoxedFuture<'a, Result<String, ToolError>> {
+                Box::pin(async move {
+                    assert!(!test_lane_allows_another_reader());
+                    Ok(args)
+                })
+            }
+        }
+
+        let root = crate::tests::OwnedTestDirectory::new("nested-lane-hook-rewrite");
+        for (original, effective) in [("stage", "status"), ("status", "stage")] {
+            let rewritten = serde_json::json!({"operation": effective});
+            let output = serde_json::json!({"updatedInput": &rewritten});
+            let hooks: HooksConfig = serde_json::from_value(serde_json::json!({
+                "PreToolUse": [{"hooks": [{
+                    "type": "command",
+                    "command": "/bin/sh",
+                    "args": ["-c", "printf '%s' \"$1\"", "hook", output.to_string()],
+                    "trust": "trusted"
+                }]}]
+            }))
+            .unwrap();
+            let dispatcher = Arc::new(
+                HookDispatcher::from_config_with_backend_and_root(&hooks, "none", root.path())
+                    .unwrap(),
+            );
+            let mut target = wrap_all(vec![Box::new(GitProbe)], dispatcher, None, None);
+            let (tools, _, finish) = bind_nested_call(target.remove(0), Vec::new());
+            finish.notify_one();
+            let args = serde_json::json!({"operation": original}).to_string();
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(5), tools[0].call(args))
+                    .await
+                    .expect("nested hook must complete")
+                    .unwrap();
+            assert_eq!(result.lines().next().unwrap(), rewritten.to_string());
+            assert!(result.contains("a PreToolUse hook rewrote this call's input"));
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_exclusive_access_requires_a_same_lane_exclusive_lease() {
+        for (outer_name, same_lane) in [("read", true), ("js", false)] {
+            let outer = ConcurrencyBoundTool::new(
+                Box::new(probe(outer_name).0),
+                Lane::new(),
+                &Default::default(),
+                Arc::default(),
+            );
+            let nested_lane = if same_lane {
+                outer.lane.clone()
+            } else {
+                Lane::new()
+            };
+            let target = ConcurrencyBoundTool::new(
+                Box::new(probe("write").0),
+                nested_lane.clone(),
+                &Default::default(),
+                Arc::default(),
+            );
+            // A second lane is occupied by an independent call. Holding the
+            // first lane exclusively does not allow the target to run there.
+            let _independent_writer = if same_lane {
+                None
+            } else {
+                Some(nested_lane.acquire(true).await)
+            };
+            LANE.scope(outer.lease("{}").await, async {
+                let lease = target.lease("{}");
+                tokio::pin!(lease);
+                assert!(futures::poll!(lease).is_pending());
+            })
+            .await;
+        }
+    }
 
     #[derive(Clone)]
     pub(super) struct ProbeTool {
@@ -1390,7 +1562,7 @@ mod prompt_release_tests {
 
     use rig::tool::{Tool, ToolOutcome};
 
-    use super::tests::{ProbeTool, probe};
+    use super::tests::{ProbeTool, bind_nested_call, probe};
     use super::*;
     use crate::permission::ask::{AskRequest, UserDecision, UserRequest};
     use crate::permission::checker::PermissionChecker;
@@ -1433,6 +1605,7 @@ mod prompt_release_tests {
         ask_tx: crate::permission::ask::AskSender,
         probe: ProbeTool,
         name: &'static str,
+        expect_lease_release: bool,
     }
 
     impl Tool for AskingProbe {
@@ -1462,11 +1635,65 @@ mod prompt_release_tests {
             ))
             .await;
             checked.map_err(|error| ToolError::ToolCallError(error.to_string().into()))?;
-            assert!(released, "the answered prompt must report the release");
+            assert_eq!(released, self.expect_lease_release);
             Tool::call(&self.probe, args)
                 .await
                 .map_err(|never| match never {})
         }
+    }
+
+    #[tokio::test]
+    async fn a_nested_prompt_keeps_other_calls_waiting_until_js_finishes() {
+        use futures::FutureExt;
+
+        let root = crate::tests::OwnedTestDirectory::new("nested-lane-prompt");
+        let (target, _, target_release, _) = probe("write");
+        let (reader, reader_entered, reader_release, _) = probe("read");
+        let (writer, writer_entered, writer_release, _) = probe("write");
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let asking = AskingProbe {
+            permission: asking_permission(root.path()),
+            ask_tx: sender,
+            probe: target,
+            name: "write",
+            expect_lease_release: false,
+        };
+        let (tools, nested_returned, finish) =
+            bind_nested_call(Box::new(asking), vec![Box::new(reader), Box::new(writer)]);
+        let tools = Arc::new(tools);
+        let js_tools = Arc::clone(&tools);
+        let js = tokio::spawn(async move { js_tools[0].call("{}".to_owned()).await });
+        let request = next_request(&mut receiver).await;
+
+        let mut read = tools[1].call("{}".to_owned());
+        let mut write = tools[2].call("{}".to_owned());
+        assert!(futures::poll!(&mut read).is_pending());
+        assert!(futures::poll!(&mut write).is_pending());
+        assert!(reader_entered.notified().now_or_never().is_none());
+        assert!(writer_entered.notified().now_or_never().is_none());
+
+        request.reply.send(UserDecision::AllowOnce).unwrap();
+        target_release.notify_one();
+        tokio::time::timeout(WAIT, nested_returned.notified())
+            .await
+            .expect("the approved nested call must return");
+        assert!(futures::poll!(&mut read).is_pending());
+        assert!(futures::poll!(&mut write).is_pending());
+        assert!(reader_entered.notified().now_or_never().is_none());
+        assert!(writer_entered.notified().now_or_never().is_none());
+
+        finish.notify_one();
+        tokio::time::timeout(WAIT, js)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        reader_release.notify_one();
+        writer_release.notify_one();
+        tokio::time::timeout(WAIT, async { tokio::try_join!(read, write) })
+            .await
+            .expect("both waiting calls must run after js returns")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1481,6 +1708,7 @@ mod prompt_release_tests {
             ask_tx: sender,
             probe: probe.clone(),
             name: "write",
+            expect_lease_release: true,
         };
         let tools = Arc::new(bind(vec![Box::new(asking), Box::new(read.clone())]));
         let write_tools = Arc::clone(&tools);
@@ -1701,6 +1929,7 @@ mod prompt_release_tests {
             ask_tx: sender,
             probe: first_probe,
             name: "write",
+            expect_lease_release: true,
         };
         let tools = Arc::new(bind(vec![
             Box::new(asking),

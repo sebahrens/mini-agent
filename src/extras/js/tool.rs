@@ -1431,7 +1431,7 @@ impl Tool for JsTool {
         }
         if self.call_tool_available() {
             globals.push(
-                "`call_tool(name: string, args?: object): {ok: boolean, text: string, truncated: boolean}` (synchronous; calls one read-only tool through the agent's tool server under that tool's own permission rules and hooks: read, grep, find_files, list_dir, lsp_navigate, lsp_diagnostics, web_search, web_fetch, memory_read, memory_search, list_mcp_resources, read_mcp_resource, job_status, todo_read and MCP tools that declare readOnlyHint. `text` is the tool's output (max 1 MiB, then `truncated`); `ok` false means the tool reported an error and `text` is its message. An unknown tool throws not_found; a tool that can change state throws denied). Example: `const hits = call_tool('grep', {pattern: 'TODO', path: 'src'}).text;`"
+                "`call_tool(name: string, args?: object): {ok: boolean, text: string, truncated: boolean}` (synchronous; calls one read-only tool through the agent's tool server under that tool's own permission rules and hooks: read, grep, find_files, list_dir, lsp_navigate, lsp_diagnostics, web_search, web_fetch, memory_read, memory_search, list_mcp_resources, read_mcp_resource, job_status (poll, wait or list only), task_evidence, todo_read and MCP tools that declare readOnlyHint. `text` is the tool's output (max 1 MiB, then `truncated`); `ok` false means the tool reported an error and `text` is its message. An unknown tool throws not_found; a tool that can change state throws denied). Example: `const hits = call_tool('grep', {pattern: 'TODO', path: 'src'}).text;`"
                     .to_string(),
             );
         }

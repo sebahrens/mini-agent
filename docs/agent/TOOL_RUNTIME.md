@@ -495,6 +495,12 @@ hook decorator re-derives the lease from the rewritten arguments before anything
 shares it), and the TUI row shows the effective call through `AgentEvent::ToolInputRewritten`
 while the transcript keeps the model's original call.
 
+A tool invoked directly by `js` on the same lane runs under the script's active
+exclusive lease. The script keeps both the writer lease and its ordering ticket while
+`call_tool` runs, even when a hook rewrites the nested arguments or the nested
+tool asks for permission. Unrelated calls wait until the script finishes.
+Shared leases and leases on another agent's lane do not confer this access.
+
 File tools (`read`, `write`, `edit`, `list_dir`, `grep`, `find_files`) resolve their path
 argument once through `resolve_tool_target` in `src/agent/tools/mod.rs`. Home expansion (`~/`,
 `$HOME/`) happens first, and the bound-versus-ambient decision is made from the expanded path: a
@@ -715,9 +721,11 @@ uses (so the tool's own permission rule, PreToolUse/PostToolUse hooks, MCP clien
 and result shaping apply) and returns `{ok, text, truncated}`. Only
 read-only tools are reachable: `read`, `grep`, `find_files`, `list_dir`,
 `lsp_navigate`, `lsp_diagnostics`, `web_search`, `web_fetch`, `memory_read`,
-`memory_search`, `list_mcp_resources`, `read_mcp_resource`, `job_status`,
+`memory_search`, `list_mcp_resources`, `read_mcp_resource`, `job_status` (poll, wait or list only, including after hook rewrites),
 `task_evidence`, `todo_read`, plus eager MCP tools whose definition declares
-`readOnlyHint`. A tool's own approval prompt is not credited against the step
+`readOnlyHint`. Nested dispatch uses the script's exclusive lease without
+queuing behind itself, including for diagnostics and MCP tools that normally
+require exclusive access. A tool's own approval prompt is not credited against the step
 deadline (only prompts the JS effects themselves raise are), so a script that
 calls a tool the permission rules ask about should expect the prompt to consume
 part of its 30 s. The audit record names the tool only by a keyed tag.

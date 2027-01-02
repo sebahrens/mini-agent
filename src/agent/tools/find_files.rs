@@ -1405,8 +1405,8 @@ impl SkippedDirectories {
 }
 
 /// Bounded record of entries the walk found but could not open (permission
-/// denied, removed mid-walk) or descend into. Callers that promise coverage
-/// (grep) report them instead of treating them as match-free.
+/// denied, removed mid-walk) or descend into. Search tools can report these
+/// omissions instead of treating them as match-free.
 #[derive(Default)]
 pub(super) struct UnopenedEntries {
     examples: Vec<PathBuf>,
@@ -2588,12 +2588,20 @@ impl Tool for FindFilesTool {
                 if walker.cancelled() {
                     return Err(ToolError::Msg("find_files cancelled".into()));
                 }
+                let unopened = walker.unopened().count;
+                let unopened_notice = if unopened == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "\n[search incomplete: could not open {unopened} directory entries (permission denied or removed during the walk)]"
+                    )
+                };
                 Ok((
                     first_results,
                     total_matches,
                     walker.work_limit_hit(),
                     format!(
-                        "{}{}",
+                        "{}{unopened_notice}{}",
                         walker.skipped_directories().notice(),
                         ignore_mode.notice(&notice_root)
                     ),
@@ -2891,6 +2899,46 @@ mod tests {
             result,
             Err(ToolError::Msg(ref msg)) if msg == "Permission denied by user"
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn find_files_reports_incomplete_coverage_for_unopened_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = TempDir::new("find-files-unopened");
+        let root = workspace.path().canonicalize().unwrap();
+        let denied = root.join("unreadable-subtree");
+        std::fs::create_dir(&denied).unwrap();
+        std::fs::write(denied.join("nested.txt"), "").unwrap();
+        std::fs::write(root.join("visible.txt"), "").unwrap();
+        let original_permissions = std::fs::metadata(&denied).unwrap().permissions();
+        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let can_list = std::fs::read_dir(&denied).is_ok();
+        let result = FindFilesTool::new(None, None, 10)
+            .with_workspace(root)
+            .call(FindFilesArgs {
+                pattern: "*.txt".into(),
+                path: None,
+                sort: FindFilesSort::Name,
+                offset: None,
+                limit: None,
+                no_ignore: true,
+                mode: FindFilesMode::Glob,
+            })
+            .await;
+        std::fs::set_permissions(&denied, original_permissions).unwrap();
+
+        let output = result.unwrap();
+        assert!(output.contains("visible.txt"), "{output}");
+        if !can_list {
+            assert!(
+                output.contains("search incomplete: could not open 1 directory"),
+                "{output}"
+            );
+            assert!(!output.contains("unreadable-subtree"), "{output}");
+            assert!(!output.contains("nested.txt"), "{output}");
+        }
     }
 
     // Fixtures live in an injected temp workspace, never the process working

@@ -309,6 +309,8 @@ impl GrepTool {
                 _ if Self::is_binary(buf) => return Ok(false),
                 _ => {}
             }
+        } else if buf.starts_with(&super::text_encoding::UTF8_BOM) {
+            buf.drain(..super::text_encoding::UTF8_BOM.len());
         }
         Ok(true)
     }
@@ -804,6 +806,11 @@ impl GrepSearch {
                 .strip_suffix(b"\r\n")
                 .or_else(|| line.strip_suffix(b"\n"))
                 .unwrap_or(&line);
+            let bytes = if line_number == 1 {
+                super::text_encoding::strip_utf8_bom(bytes).0
+            } else {
+                bytes
+            };
             let text = String::from_utf8_lossy(bytes);
             let found = if before_line - line_budget > line.len() as u64 {
                 // A retained prefix is context only. Regexes such as `x$`
@@ -2965,6 +2972,43 @@ mod tests {
         }
         out.flush().unwrap();
         assert!(std::fs::metadata(path).unwrap().len() > MAX_SEARCH_FILE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn grep_skips_a_leading_utf8_bom_in_buffered_and_streamed_files() {
+        use std::io::Write;
+
+        let workspace = TempDir::new("grep-utf8-bom");
+        let root = workspace.path().canonicalize().unwrap();
+        let source = "\u{feff}needle\n\u{feff}needle\n";
+        std::fs::write(root.join("small.txt"), source).unwrap();
+        let mut large = std::fs::File::create(root.join("large.txt")).unwrap();
+        large.write_all(source.as_bytes()).unwrap();
+        let block = format!("{}\n", "x".repeat(4095)).repeat(16);
+        for _ in 0..=MAX_SEARCH_FILE_BYTES / block.len() as u64 {
+            large.write_all(block.as_bytes()).unwrap();
+        }
+        drop(large);
+
+        let tool = GrepTool::new(None, None, 50).with_workspace(&root);
+        for name in ["small.txt", "large.txt"] {
+            let first = tool
+                .call(grep_args("^needle$", Some(name), None))
+                .await
+                .unwrap();
+            assert!(first.contains(&format!("{name}:1:needle")), "{first}");
+            assert!(!first.contains(&format!("{name}:2:")), "{first}");
+
+            let interior = tool
+                .call(grep_args("^\u{feff}needle$", Some(name), None))
+                .await
+                .unwrap();
+            assert!(
+                interior.contains(&format!("{name}:2:\u{feff}needle")),
+                "{interior}"
+            );
+            assert!(!interior.contains(&format!("{name}:1:")), "{interior}");
+        }
     }
 
     #[tokio::test]
