@@ -11,11 +11,11 @@ pkgbase = zerostack-bin
 	conflicts = mini-agent
 	source_x86_64 = zerostack-bin-1.13.1-x86_64.tar.gz::https://github.com/sebahrens/mini-agent/releases/download/v1.13.1/mini-agent-x86_64-unknown-linux-musl.tar.gz
 	source_x86_64 = LICENSE::https://raw.githubusercontent.com/sebahrens/mini-agent/v1.13.1/LICENSE
-	sha256sums_x86_64 = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums_x86_64 = 55d83fed1fe7a9e769ab921068f44dcb7172aaa6084e237edb16816f304d2e39
 	sha256sums_x86_64 = 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
 	source_aarch64 = zerostack-bin-1.13.1-aarch64.tar.gz::https://github.com/sebahrens/mini-agent/releases/download/v1.13.1/mini-agent-aarch64-unknown-linux-musl.tar.gz
 	source_aarch64 = LICENSE::https://raw.githubusercontent.com/sebahrens/mini-agent/v1.13.1/LICENSE
-	sha256sums_aarch64 = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums_aarch64 = 859c2a5cfdb26dc20fb1a53ec3f65588956dc571f21de259fb3bdb5efbb65268
 	sha256sums_aarch64 = 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
 
 pkgname = zerostack-bin

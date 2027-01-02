@@ -4,9 +4,9 @@ package:
 
 source:
   - url: https://github.com/sebahrens/mini-agent/releases/download/v1.13.1/mini-agent-x86_64-unknown-linux-musl.tar.gz  # [linux and x86_64]
-    sha256: 0000000000000000000000000000000000000000000000000000000000000000
+    sha256: 55d83fed1fe7a9e769ab921068f44dcb7172aaa6084e237edb16816f304d2e39
   - url: https://github.com/sebahrens/mini-agent/releases/download/v1.13.1/mini-agent-aarch64-unknown-linux-musl.tar.gz  # [linux and aarch64]
-    sha256: 0000000000000000000000000000000000000000000000000000000000000000
+    sha256: 859c2a5cfdb26dc20fb1a53ec3f65588956dc571f21de259fb3bdb5efbb65268
   - url: https://raw.githubusercontent.com/sebahrens/mini-agent/v1.13.1/LICENSE
     sha256: 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
 

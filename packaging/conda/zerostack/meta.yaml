@@ -4,7 +4,7 @@ package:
 
 source:
   url: https://github.com/sebahrens/mini-agent/releases/download/v1.13.1/mini-agent-v1.13.1-source.tar.gz
-  sha256: 0000000000000000000000000000000000000000000000000000000000000000
+  sha256: 1a1af4ea7c39df58e080ab8b47f819f31dccfcebae38481c0cb90708c247d0b4
 
 build:
   number: 0
