@@ -836,6 +836,10 @@ pub(crate) struct App<'a> {
     rewind_escape: Option<std::time::Instant>,
     /// The open transcript search (`transcript_search` key, `/find`).
     transcript_search: Option<search_app::TranscriptSearch>,
+    #[cfg(feature = "export")]
+    share_request: Option<share_app::ShareRequest>,
+    #[cfg(feature = "export")]
+    share_request_id: u64,
     git_status_tx: mpsc::Sender<GitStatusRefresh>,
     git_status_rx: mpsc::Receiver<GitStatusRefresh>,
     /// A command-backed status segment's text changed (repaint wanted).
@@ -1514,6 +1518,10 @@ impl<'a> App<'a> {
             loop_state: EventLoopState::default(),
             rewind_escape: None,
             transcript_search: None,
+            #[cfg(feature = "export")]
+            share_request: None,
+            #[cfg(feature = "export")]
+            share_request_id: 0,
             git_status_tx,
             git_status_rx,
             command_segment_tx,
@@ -2081,6 +2089,8 @@ impl<'a> App<'a> {
     pub(super) async fn teardown_owners(&mut self) {
         // Schedules are session-local; nothing may fire during teardown.
         self.cron.stop_all();
+        #[cfg(feature = "export")]
+        drop(self.share_request.take());
         // Deferred SessionStart/native startup work must finish before session
         // end hooks and the final save observe the session.
         if let Err(error) = self.finish_startup_work().await {
@@ -2980,7 +2990,7 @@ impl<'a> App<'a> {
             || self.input.picker.as_ref().is_some_and(Picker::active)
             || self.input.vim_enabled();
         #[cfg(feature = "export")]
-        let owned = owned || share_app::cancel_active();
+        let owned = owned || self.share_request.is_some();
         key.code == KeyCode::Esc
             && key.modifiers.is_empty()
             && key.kind == crossterm::event::KeyEventKind::Press
@@ -3145,7 +3155,7 @@ impl<'a> App<'a> {
                 return Ok(ControlFlow::Break(()));
             }
             #[cfg(feature = "export")]
-            UserEvent::ShareDone(result) => self.finish_share(result)?,
+            UserEvent::ShareDone { id, result } => self.finish_share(id, result)?,
             UserEvent::LinkOpenFailed(error) => {
                 self.renderer
                     .write_line(&format!("cannot open link: {error}"), C_ERROR)?;
@@ -3477,6 +3487,23 @@ impl<'a> App<'a> {
         {
             return self.start_transcript_search(None);
         }
+        #[cfg(feature = "export")]
+        if key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+            && key.kind == crossterm::event::KeyEventKind::Press
+            && self.share_request.is_some()
+            && self.permission_prompt.is_none()
+            && self.question_prompt.is_none()
+            && !self.renderer.selection_active
+            && !self.renderer.chain_but_mode
+            && self.renderer.chain_prompt.is_none()
+            && !self.input.picker.as_ref().is_some_and(Picker::active)
+        {
+            drop(self.share_request.take());
+            self.rewind_escape = None;
+            self.renderer.write_line("share cancelled", C_AGENT)?;
+            return Ok(());
+        }
         let eligible_escape = key.code == KeyCode::Esc
             && key.modifiers.is_empty()
             && key.kind == crossterm::event::KeyEventKind::Press
@@ -3520,12 +3547,6 @@ impl<'a> App<'a> {
             self.renderer.clear_selection();
             return Ok(());
         }
-        #[cfg(feature = "export")]
-        if key.code == KeyCode::Esc && share_app::cancel_active() {
-            self.renderer.write_line("share cancelled", C_AGENT)?;
-            return Ok(());
-        }
-
         if action == Some(KeyAction::HistorySearch) {
             if self.input.history_search_active() {
                 self.input.history_search_next();
@@ -6537,14 +6558,19 @@ impl<'a> App<'a> {
         let mut command = text.split_whitespace();
         let name = command.next();
         let argument = command.next();
-        if selected_session.is_some()
-            || matches!(
-                name,
-                Some("/import" | "/fork" | "/new" | "/clear" | "/rename" | "/worktree")
-            )
-            || name == Some("/sessions")
-                && argument.is_some_and(|arg| arg != "--all" && arg != "delete")
-        {
+        let switches_session = selected_session.is_some()
+            || matches!(name, Some("/import" | "/fork"))
+            || matches!(name, Some("/sessions" | "/resume"))
+                && argument.is_some_and(|arg| arg != "--all" && arg != "delete");
+        #[cfg(feature = "export")]
+        if switches_session && self.share_request.is_some() {
+            self.renderer.write_line(
+                "Finish or cancel the share request before changing sessions",
+                C_ERROR,
+            )?;
+            return Ok(());
+        }
+        if switches_session || matches!(name, Some("/new" | "/clear" | "/rename" | "/worktree")) {
             #[cfg(feature = "mcp")]
             if self
                 .mcp_admin

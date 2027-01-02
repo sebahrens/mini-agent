@@ -29,6 +29,10 @@ pub(super) fn fixture_app(ui: UiContext<'_>) -> App<'_> {
         loop_state: EventLoopState::default(),
         rewind_escape: None,
         transcript_search: None,
+        #[cfg(feature = "export")]
+        share_request: None,
+        #[cfg(feature = "export")]
+        share_request_id: 0,
         git_status_tx,
         git_status_rx,
         command_segment_tx,

@@ -618,6 +618,8 @@ pub fn fork_session(source: &Session) -> anyhow::Result<Session> {
     fork.native_frontier = source.native_frontier.fork();
     fork.file_checkpoints = Default::default();
     fork.id = CompactString::new(Uuid::new_v4().to_string());
+    // The existing gist belongs to the source session.
+    fork.shared_gist_id = None;
     super::storage::fork_tool_outputs(&source.id, &mut fork);
     if !fork.name.is_empty() {
         fork.name = CompactString::new(format!("{} (fork)", fork.name));
@@ -779,6 +781,18 @@ mod fork75_tests {
         assert_eq!(fork.messages[4].user.as_ref(), Some(&user));
         assert_eq!(fork.messages[4].content, "before image\nafter image");
         assert_eq!(serde_json::to_vec(&source).unwrap(), before);
+    }
+
+    #[test]
+    fn fork_session_starts_unshared_and_preserves_the_original_gist() {
+        let mut source = conversation();
+        source.shared_gist_id = Some("sourcegist".into());
+
+        let fork = fork_session(&source).unwrap();
+
+        assert_ne!(fork.id, source.id);
+        assert!(fork.shared_gist_id.is_none());
+        assert_eq!(source.shared_gist_id.as_deref(), Some("sourcegist"));
     }
 
     #[test]

@@ -843,6 +843,13 @@ pub fn flush_deferred_session(session_id: &str) -> anyhow::Result<()> {
     deferred::flush(Some(session_id))
 }
 
+/// A pending turn's journal starts on the preceding settled snapshot. Join
+/// its deferred writer before appending, while retaining any save error for
+/// the normal turn-end or exit reporter.
+pub(super) fn wait_for_journal_base(session_id: &str) {
+    deferred::wait_for_journal_base(session_id);
+}
+
 /// Opt this test thread into deferred turn-end saves until dropped.
 #[cfg(test)]
 pub(crate) struct DeferSavesForTest(());
@@ -1013,6 +1020,8 @@ mod deferred {
         /// the disk synchronously after a save.
         pub(super) static ENABLED_FOR_TEST: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        pub(super) static RELEASE_WRITER_ON_JOURNAL_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+            const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn runtime() -> Option<tokio::runtime::Handle> {
@@ -1129,6 +1138,12 @@ mod deferred {
         slot.queued = None;
         let mut slots = wait_idle(slots, Some(session_id));
         slots.remove(session_id);
+    }
+
+    pub(super) fn wait_for_journal_base(session_id: &str) {
+        #[cfg(test)]
+        RELEASE_WRITER_ON_JOURNAL_WAIT.with(|release| drop(release.take()));
+        drop(wait_idle(slots(), Some(session_id)));
     }
 
     pub(super) fn flush(session_id: Option<&str>) -> anyhow::Result<()> {
@@ -2621,6 +2636,60 @@ mod readonly_import_tests {
                 .rewind_undo
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_new_turn_journal_survives_the_previous_deferred_snapshot() {
+        use super::super::{MessageRole, turn_journal};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = crate::tests::OwnedTestDirectory::new("turn-journal-deferred-base");
+        let _environment = scoped_state(&root);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _defer = defer_saves_for_test();
+            let mut session = Session::new("openrouter", "m", 128_000, "");
+            session.add_message(MessageRole::User, "older prompt");
+            session.add_message(MessageRole::Assistant, "older answer");
+            save_session(&session).unwrap();
+
+            let base_len = session.messages.len();
+            session.add_message(MessageRole::User, "settling prompt");
+            turn_journal::append(&session, base_len);
+            session.add_message(MessageRole::Assistant, "settled answer");
+
+            // Occupy the only blocking lane until the new turn tries to use
+            // its journal. The preceding snapshot cannot publish earlier.
+            let (started, wait_started) = mpsc::channel();
+            let (release, wait_release) = mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait_release.recv_timeout(Duration::from_secs(10));
+            });
+            wait_started.recv_timeout(Duration::from_secs(10)).unwrap();
+            save_session_deferred(&session).unwrap();
+            deferred::RELEASE_WRITER_ON_JOURNAL_WAIT.with(|slot| slot.set(Some(release)));
+
+            let base_len = session.messages.len();
+            session.add_message(MessageRole::User, "following prompt");
+            session.add_tool_call_with_id("next-call", "read", &serde_json::json!({"path":"a"}));
+            turn_journal::append(&session, base_len);
+            deferred::RELEASE_WRITER_ON_JOURNAL_WAIT.with(|slot| drop(slot.take()));
+            blocker.await.unwrap();
+            flush_deferred_session(&session.id).unwrap();
+
+            let loaded = load_session_exact(&session.id).unwrap().unwrap();
+            turn_journal::discard(&session.id);
+            assert_eq!(loaded.messages[base_len - 1].content, "settled answer");
+            assert_eq!(loaded.messages[base_len].content, "following prompt");
+            let recovered_result = &loaded.messages[base_len + 2];
+            assert_eq!(recovered_result.role, MessageRole::ToolResult);
+            assert_eq!(recovered_result.tool_call_id.as_deref(), Some("next-call"));
+        });
     }
 
     fn scoped_state(root: &crate::tests::OwnedTestDirectory) -> crate::tests::ScopedProcessEnv {

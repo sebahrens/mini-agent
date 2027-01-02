@@ -4,39 +4,19 @@
 //! hold the event loop (no keys, no redraw) for that long, so it runs as a
 //! task that reports through [`UserEvent::ShareDone`]; Esc aborts it.
 use super::*;
-use std::sync::Mutex;
+use crate::extras::export::GistShare;
 
-/// The running upload, if any. One at a time: a second `/share confirm`
-/// while one is active is refused.
-static ACTIVE: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
-
-type Slot = Mutex<Option<tokio::task::AbortHandle>>;
-
-fn lock(slot: &'static Slot) -> std::sync::MutexGuard<'static, Option<tokio::task::AbortHandle>> {
-    slot.lock().unwrap_or_else(|error| error.into_inner())
+/// The request remains active until the App consumes its completion or cancels it.
+pub(super) struct ShareRequest {
+    id: u64,
+    session_id: compact_str::CompactString,
+    abort: tokio::task::AbortHandle,
 }
 
-fn active() -> std::sync::MutexGuard<'static, Option<tokio::task::AbortHandle>> {
-    lock(&ACTIVE)
-}
-
-/// Spawn `work` and record its abort handle in `slot`, which the task clears
-/// when it finishes. The slot stays locked from before the spawn until the
-/// handle is stored, so a task that finishes without suspending cannot clear
-/// the slot first and leave a finished task's handle behind for good
-/// (mini-agent-nvnkx.261).
-fn spawn_tracked<F>(slot: &'static Slot, work: F) -> tokio::task::JoinHandle<()>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let mut guard = lock(slot);
-    let task = tokio::spawn(async move {
-        work.await;
-        *lock(slot) = None;
-    });
-    *guard = Some(task.abort_handle());
-    drop(guard);
-    task
+impl Drop for ShareRequest {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
 }
 
 /// Whether the submitted text is `/unshare`.
@@ -52,21 +32,29 @@ pub(super) fn is_confirm(text: &str) -> bool {
     )
 }
 
-/// Abort the running upload. Returns whether one was running.
-pub(super) fn cancel_active() -> bool {
-    match active().take() {
-        Some(handle) => {
-            handle.abort();
-            true
-        }
-        None => false,
-    }
-}
-
 impl App<'_> {
+    fn spawn_share_request(
+        &mut self,
+        work: impl Future<Output = Result<GistShare, String>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        self.share_request_id = self.share_request_id.wrapping_add(1);
+        let id = self.share_request_id;
+        let tx = self.user_tx.clone();
+        let task = tokio::spawn(async move {
+            let result = work.await;
+            let _ = tx.send(UserEvent::ShareDone { id, result }).await;
+        });
+        self.share_request = Some(ShareRequest {
+            id,
+            session_id: self.ui.session.id.clone(),
+            abort: task.abort_handle(),
+        });
+        task
+    }
+
     /// Render the export and upload it in the background.
     pub(super) fn start_share(&mut self) -> anyhow::Result<()> {
-        if active().is_some() {
+        if self.share_request.is_some() {
             self.renderer.write_line(
                 "a share upload is already running (Esc cancels it)",
                 C_ERROR,
@@ -89,18 +77,10 @@ impl App<'_> {
             C_AGENT,
         )?;
         let existing = session.shared_gist_id.as_ref().map(|id| id.to_string());
-        let tx = self.user_tx.clone();
-        spawn_tracked(&ACTIVE, async move {
-            let result = crate::extras::export::share_gist(
-                &filename,
-                &html,
-                &description,
-                existing.as_deref(),
-            )
-            .await
-            .map_err(|error| error.to_string());
-            *active() = None;
-            let _ = tx.send(UserEvent::ShareDone(result)).await;
+        self.spawn_share_request(async move {
+            crate::extras::export::share_gist(&filename, &html, &description, existing.as_deref())
+                .await
+                .map_err(|error| error.to_string())
         });
         Ok(())
     }
@@ -114,7 +94,7 @@ impl App<'_> {
             )?;
             return Ok(());
         };
-        if active().is_some() {
+        if self.share_request.is_some() {
             self.renderer.write_line(
                 "a share request is already running (Esc cancels it)",
                 C_ERROR,
@@ -123,21 +103,16 @@ impl App<'_> {
         }
         self.renderer
             .write_line("deleting the shared gist… (Esc cancels)", C_AGENT)?;
-        let tx = self.user_tx.clone();
-        spawn_tracked(&ACTIVE, async move {
-            let result = crate::extras::export::unshare_gist(&id)
+        self.spawn_share_request(async move {
+            crate::extras::export::unshare_gist(&id)
                 .await
-                .map(|source| crate::extras::export::GistShare {
+                .map(|source| GistShare {
                     url: String::new(),
                     id: String::new(),
                     updated: false,
                     source,
                 })
-                .map_err(|error| error.to_string());
-            // Cleared before the event is sent, so a later `/share confirm`
-            // never sees the finished upload.
-            *active() = None;
-            let _ = tx.send(UserEvent::ShareDone(result)).await;
+                .map_err(|error| error.to_string())
         });
         Ok(())
     }
@@ -145,8 +120,18 @@ impl App<'_> {
     /// Report a finished upload or deletion. An empty URL marks a deletion.
     pub(super) fn finish_share(
         &mut self,
-        result: Result<crate::extras::export::GistShare, String>,
+        id: u64,
+        result: Result<GistShare, String>,
     ) -> anyhow::Result<()> {
+        if self.share_request.as_ref().is_none_or(|work| work.id != id) {
+            return Ok(());
+        }
+        let request = self.share_request.take().expect("matching share request");
+        if request.session_id != self.ui.session.id {
+            self.renderer
+                .write_line("Share request finished for a different session", C_ERROR)?;
+            return Ok(());
+        }
         match result {
             Ok(share) if share.url.is_empty() => {
                 self.ui.session.shared_gist_id = None;
@@ -187,6 +172,44 @@ impl App<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extras::export::TokenSource;
+
+    fn fixture<'a>(
+        root: &std::path::Path,
+        cli: &'a crate::cli::Cli,
+        cfg: &'a config::Config,
+        session: &'a mut Session,
+        context: &'a mut crate::context::ContextFiles,
+    ) -> App<'a> {
+        let workspace = Arc::new(crate::paths::WorkspaceBinding::capture(root).unwrap());
+        super::super::test_support::fixture_app(UiContext::new(
+            cli,
+            cfg,
+            session,
+            context,
+            workspace.clone(),
+            crate::provider::create_client(
+                "openrouter",
+                Some("unused"),
+                cfg.custom_providers_map(),
+                None,
+            )
+            .unwrap(),
+            None,
+            None,
+            crate::sandbox::Sandbox::new(false, "none").with_workspace_binding(workspace),
+            None,
+        ))
+    }
+
+    fn gist(id: &str) -> GistShare {
+        GistShare {
+            url: format!("https://gist.github.com/test/{id}"),
+            id: id.to_owned(),
+            updated: false,
+            source: TokenSource::GithubToken,
+        }
+    }
 
     #[test]
     fn unshare_is_recognised_exactly() {
@@ -205,23 +228,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_aborts_the_running_upload_once() {
-        assert!(!cancel_active());
-        let task = tokio::spawn(std::future::pending::<()>());
-        *active() = Some(task.abort_handle());
-        assert!(cancel_active());
+    async fn typing_preserves_a_share_request_and_escape_only_cancels_the_share() {
+        let root = crate::tests::OwnedTestDirectory::new("share-escape");
+        let cli = crate::cli::Cli {
+            no_session: true,
+            ..Default::default()
+        };
+        let cfg = config::Config::default();
+        let mut context = crate::context::load(true);
+        let mut session = Session::new("openrouter", "fixture", 128_000, "");
+        let mut app = fixture(root.path(), &cli, &cfg, &mut session, &mut context);
+        let task = app.spawn_share_request(std::future::pending());
+        app.run.is_running = true;
+        for code in [KeyCode::Char('x'), KeyCode::Esc] {
+            let event = UserEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert!(
+                crate::startup::heap_future(|| app.handle_user_event(event))
+                    .await
+                    .unwrap()
+                    .is_continue()
+            );
+            if code == KeyCode::Char('x') {
+                assert_eq!(app.input.buffer, "x");
+                assert!(app.share_request.is_some());
+            }
+        }
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(!cancel_active());
+        assert!(app.share_request.is_none());
+        assert!(app.run.is_running);
+        assert!(app.rewind_escape.is_none());
+        assert!(app.renderer.captured_output().contains("share cancelled"));
     }
 
-    static RACE_SLOT: Slot = Mutex::new(None);
+    #[tokio::test]
+    async fn share_completion_never_crosses_request_or_session_boundaries() {
+        let root = crate::tests::OwnedTestDirectory::new("share-completion");
+        let cli = crate::cli::Cli {
+            no_session: true,
+            ..Default::default()
+        };
+        let cfg = config::Config::default();
+        let mut context = crate::context::load(true);
+        let mut session = Session::new("openrouter", "fixture", 128_000, "");
+        session.shared_gist_id = Some("original".into());
+        let origin = session.id.clone();
+        let mut app = fixture(root.path(), &cli, &cfg, &mut session, &mut context);
+        let first = app.spawn_share_request(async { Ok(gist("stale")) });
+        first.await.unwrap();
+        let stale = app.user_rx.try_recv().unwrap();
+        crate::startup::heap_future(|| app.run_slash_command("/fork"))
+            .await
+            .unwrap();
+        assert_eq!(app.ui.session.id, origin);
+        assert!(
+            app.renderer
+                .captured_output()
+                .contains("Finish or cancel the share request")
+        );
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_task_that_finishes_at_once_never_leaves_its_handle_behind() {
-        for _ in 0..3000 {
-            let task = spawn_tracked(&RACE_SLOT, async {});
-            task.await.unwrap();
-            assert!(lock(&RACE_SLOT).is_none(), "finished task kept its handle");
-        }
+        drop(app.share_request.take());
+        let next = app.spawn_share_request(async { Ok(gist("new")) });
+        next.await.unwrap();
+        let completion = app.user_rx.try_recv().unwrap();
+        assert!(
+            crate::startup::heap_future(|| app.handle_user_event(stale))
+                .await
+                .unwrap()
+                .is_continue()
+        );
+        assert_eq!(app.ui.session.shared_gist_id.as_deref(), Some("original"));
+        assert!(app.share_request.is_some());
+
+        app.ui.session.id = "other-session".into();
+        assert!(
+            crate::startup::heap_future(|| app.handle_user_event(completion))
+                .await
+                .unwrap()
+                .is_continue()
+        );
+        assert_eq!(app.ui.session.shared_gist_id.as_deref(), Some("original"));
+        assert!(app.share_request.is_none());
+
+        app.spawn_share_request(async { Ok(gist("current")) })
+            .await
+            .unwrap();
+        let completion = app.user_rx.try_recv().unwrap();
+        assert!(
+            crate::startup::heap_future(|| app.handle_user_event(completion))
+                .await
+                .unwrap()
+                .is_continue()
+        );
+        assert_eq!(app.ui.session.shared_gist_id.as_deref(), Some("current"));
+        assert!(app.share_request.is_none());
     }
 }

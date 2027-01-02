@@ -640,38 +640,37 @@ fn retry_hint_headers(headers: &http::HeaderMap) -> http::HeaderMap {
 
 /// Upper bound on the error body kept and read; the rest is discarded.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Total time spent collecting error details after the status and headers arrive.
+const MAX_ERROR_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Reads at most `MAX_ERROR_BODY_BYTES` of a non-2xx body so a gateway that
-/// streams an endless or huge error cannot grow memory without limit.
+/// Reads a bounded prefix of a non-2xx body. The connection's idle timeout
+/// alone would let a gateway delay the already received status and retry hint
+/// by sending one chunk at a time without completing the body.
 async fn read_error_body(mut response: reqwest::Response) -> String {
+    let deadline = tokio::time::Instant::now() + MAX_ERROR_BODY_WAIT;
     let mut body = Vec::new();
-    let mut truncated = false;
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
+    let suffix = loop {
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 let room = MAX_ERROR_BODY_BYTES - body.len();
-                if chunk.len() > room {
-                    body.extend_from_slice(&chunk[..room]);
-                    truncated = true;
-                    break;
-                }
-                body.extend_from_slice(&chunk);
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 if body.len() == MAX_ERROR_BODY_BYTES {
                     // Exactly at the cap; anything further is dropped.
-                    truncated = true;
-                    break;
+                    break "... [error body truncated]";
                 }
             }
-            Ok(None) => break,
-            Err(error) => {
-                return format!("failed to read error response body: {error}");
+            Ok(Ok(None)) => break "",
+            Ok(Err(error)) => {
+                return format!(
+                    "failed to read error response body: {}",
+                    error.without_url()
+                );
             }
+            Err(_) => break "... [error body read timed out]",
         }
-    }
+    };
     let mut text = String::from_utf8_lossy(&body).into_owned();
-    if truncated {
-        text.push_str("... [error body truncated]");
-    }
+    text.push_str(suffix);
     text
 }
 
@@ -1194,6 +1193,56 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn unfinished_error_body_keeps_status_and_retry_after_at_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client.get(format!("http://{}", listener.local_addr().unwrap()));
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\n\
+                      Content-Length: 32\r\n\r\nslow down",
+                )
+                .await
+                .unwrap();
+            socket
+        };
+        let (_socket, response) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, request.send())
+        })
+        .await
+        .unwrap();
+
+        // The provider has sent the status and a partial body. Keep its
+        // connection open and advance only the reader's overall deadline.
+        tokio::time::pause();
+        let failed = response_error(response.unwrap(), None);
+        tokio::pin!(failed);
+        assert!(futures::poll!(&mut failed).is_pending());
+        tokio::time::advance(MAX_ERROR_BODY_WAIT).await;
+        let error = completion_error(
+            tokio::time::timeout(Duration::from_secs(1), failed)
+                .await
+                .expect("unfinished error body must reach its deadline"),
+        );
+
+        assert_eq!(
+            error.provider_response_status(),
+            Some(http::StatusCode::TOO_MANY_REQUESTS),
+        );
+        assert_eq!(
+            error.provider_response_body(),
+            Some("slow down... [error body read timed out]"),
+        );
+        assert_eq!(
+            crate::retry::provider_retry_hint(&error, std::time::SystemTime::now()),
+            Some(Duration::from_secs(30)),
+        );
+    }
+
     // mini-agent-h6wfe: a connection failure must not echo the key= query.
     #[tokio::test]
     async fn transport_error_text_never_contains_the_url_query_key() {
@@ -1712,13 +1761,17 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let snapshots = crate::rate_limits::snapshots();
-        let tokens = snapshots
+        let snapshot = snapshots
             .iter()
-            .flat_map(|s| &s.buckets)
+            .find(|snapshot| snapshot.host == "127.0.0.1")
+            .expect("loopback provider recorded");
+        let tokens = snapshot
+            .buckets
+            .iter()
             .find(|b| b.name == "tokens")
             .expect("tokens bucket recorded");
         assert_eq!(tokens.remaining, Some(40.0));
-        assert!(crate::rate_limits::warning(&snapshots).is_some());
+        assert!(crate::rate_limits::warning(&snapshots, snapshot.captured.unwrap()).is_some());
     }
 
     #[tokio::test]

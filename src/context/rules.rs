@@ -167,27 +167,39 @@ fn frontmatter_patterns(yaml: &str, rule: &mut ParsedRule) -> Result<(), String>
     Ok(())
 }
 
-/// A scalar `paths` value may list several globs separated by commas, but a
-/// comma inside `{a,b}` braces belongs to the glob.
+/// Commas delimit globs outside brace alternatives and character classes.
 fn split_patterns(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
-    let mut current = String::new();
-    for character in text.chars() {
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((offset, character)) = chars.next() {
         match character {
-            '{' => {
-                depth += 1;
-                current.push(character);
+            '\\' if !std::path::is_separator('\\') => {
+                chars.next();
             }
-            '}' => {
-                depth = depth.saturating_sub(1);
-                current.push(character);
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '[' => {
+                let class = &text[offset + 1..];
+                let class = class.strip_prefix(['!', '^']).unwrap_or(class);
+                // A closing bracket at the start of a class is a member.
+                let class = class.strip_prefix(']').unwrap_or(class);
+                if let Some((_, rest)) = class.split_once(']') {
+                    let end = text.len() - rest.len();
+                    while chars.peek().is_some_and(|(next, _)| *next < end) {
+                        chars.next();
+                    }
+                }
             }
-            ',' if depth == 0 => parts.push(std::mem::take(&mut current)),
-            _ => current.push(character),
+            ',' if depth == 0 => {
+                parts.push(&text[start..offset]);
+                start = offset + 1;
+            }
+            _ => {}
         }
     }
-    parts.push(current);
+    parts.push(&text[start..]);
     parts
         .into_iter()
         .map(|part| part.trim().trim_matches(['"', '\'']).trim().to_owned())
@@ -245,6 +257,37 @@ mod tests {
             inline.patterns,
             Some(vec!["a/**".to_owned(), "b/*.md".to_owned()])
         );
+    }
+
+    #[test]
+    fn scoped_rule_globs_keep_commas_inside_character_classes() {
+        let rule = parse_rule(
+            "---\npaths: 'src/[a,b].rs, src/[]x,].md, src/[!x,].txt, docs/**'\n---\nBody",
+        );
+        assert!(rule.notes.is_empty(), "{:?}", rule.notes);
+        let set = compile(&rule.patterns.unwrap()).unwrap();
+        for name in [
+            "src/a.rs",
+            "src/,.rs",
+            "src/].md",
+            "src/4.txt",
+            "docs/example",
+        ] {
+            assert!(set.is_match(name), "{name}");
+        }
+        for name in ["b].rs", "src/x.rs", "src/x.txt"] {
+            assert!(!set.is_match(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_rule_globs_keep_escaped_commas() {
+        let rule = parse_rule("---\npaths: 'src/a\\,b.rs, docs/**'\n---\nBody");
+        let set = compile(&rule.patterns.unwrap()).unwrap();
+        assert!(set.is_match("src/a,b.rs"));
+        assert!(set.is_match("docs/example"));
+        assert!(!set.is_match("b.rs"));
     }
 
     #[test]

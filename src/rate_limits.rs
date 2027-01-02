@@ -3,14 +3,13 @@
 //!
 //! Only non-secret numeric/time headers are kept: `anthropic-ratelimit-*`,
 //! `x-ratelimit-*`, `ratelimit-*` and `x-codex-*` plan windows. The latest
-//! snapshot per provider host lives in a small process-wide store that
-//! `/cost` and the headless result read.
+//! snapshot per provider host lives in a small process-wide store read by `/cost`.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-/// Fraction of a bucket below which the status line warns.
+/// Fraction of a bucket below which `/cost` warns.
 pub(crate) const WARN_BELOW_FRACTION: f64 = 0.10;
 /// Header values longer than this are not numeric/time data and are ignored.
 const MAX_VALUE_LEN: usize = 64;
@@ -35,6 +34,8 @@ pub(crate) struct Bucket {
     /// Reset as the provider wrote it (RFC 3339 instant or a duration).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reset: Option<String>,
+    #[serde(skip)]
+    reset_at: Option<SystemTime>,
     /// Plan-window usage in percent (`x-codex-*-used-percent`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) used_percent: Option<f64>,
@@ -52,7 +53,11 @@ impl Bucket {
             .map(|used| (1.0 - used / 100.0).clamp(0.0, 1.0))
     }
 
-    pub(crate) fn describe(&self) -> String {
+    fn has_reset(&self, now: SystemTime) -> bool {
+        self.reset_at.is_some_and(|reset| reset <= now)
+    }
+
+    fn describe(&self, now: SystemTime) -> String {
         let mut text = format!("{}:", self.name);
         match (self.remaining, self.limit) {
             (Some(remaining), Some(limit)) => {
@@ -64,7 +69,9 @@ impl Bucket {
         if let Some(used) = self.used_percent {
             text.push_str(&format!(" {}% used", trim(used)));
         }
-        if let Some(reset) = &self.reset {
+        if self.has_reset(now) {
+            text.push_str(" (last reported before reset)");
+        } else if let Some(reset) = &self.reset {
             text.push_str(&format!(", resets {reset}"));
         }
         text
@@ -89,11 +96,10 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     /// Buckets that dropped below `fraction` of their capacity.
-    pub(crate) fn low_buckets(&self, fraction: f64) -> Vec<&Bucket> {
-        self.buckets
-            .iter()
-            .filter(|bucket| bucket.remaining_fraction().is_some_and(|f| f < fraction))
-            .collect()
+    fn low_buckets(&self, fraction: f64, now: SystemTime) -> impl Iterator<Item = &Bucket> {
+        self.buckets.iter().filter(move |bucket| {
+            !bucket.has_reset(now) && bucket.remaining_fraction().is_some_and(|f| f < fraction)
+        })
     }
 }
 
@@ -103,6 +109,7 @@ pub(crate) fn parse<'a>(
     host: &str,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<Snapshot> {
+    let captured = SystemTime::now();
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
     for (name, value) in headers {
         let value = value.trim();
@@ -147,16 +154,23 @@ pub(crate) fn parse<'a>(
             "limit" => slot.limit = number,
             "remaining" => slot.remaining = number,
             "used_percent" => slot.used_percent = number,
-            "reset"
-                if crate::retry::parse_go_duration(value).is_some()
-                    || value.parse::<jiff::Timestamp>().is_ok() =>
-            {
-                slot.reset = Some(value.to_string());
+            "reset" => {
+                let deadline = crate::retry::parse_go_duration(value)
+                    .and_then(|wait| captured.checked_add(wait))
+                    .or_else(|| SystemTime::try_from(value.parse::<jiff::Timestamp>().ok()?).ok());
+                if let Some(deadline) = deadline {
+                    slot.reset = Some(value.to_string());
+                    slot.reset_at = Some(deadline);
+                }
             }
             "reset_after_seconds" => {
-                slot.reset = number
-                    .filter(|s| *s >= 0.0)
-                    .map(|s| format!("in {}s", trim(s)));
+                if let Some(seconds) = number
+                    && let Ok(wait) = Duration::try_from_secs_f64(seconds)
+                    && let Some(deadline) = captured.checked_add(wait)
+                {
+                    slot.reset = Some(format!("in {}s", trim(seconds)));
+                    slot.reset_at = Some(deadline);
+                }
             }
             _ => {}
         }
@@ -168,7 +182,7 @@ pub(crate) fn parse<'a>(
     (!buckets.is_empty()).then(|| Snapshot {
         host: host.to_string(),
         buckets,
-        captured: Some(SystemTime::now()),
+        captured: Some(captured),
     })
 }
 
@@ -195,29 +209,32 @@ pub(crate) fn snapshots() -> Vec<Snapshot> {
     STORE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// One status-line warning when any bucket is nearly exhausted.
-pub(crate) fn warning(snapshots: &[Snapshot]) -> Option<String> {
+/// One `/cost` warning when any bucket is nearly exhausted.
+pub(crate) fn warning(snapshots: &[Snapshot], now: SystemTime) -> Option<String> {
     snapshots.iter().find_map(|snapshot| {
-        let low = snapshot.low_buckets(WARN_BELOW_FRACTION);
-        let first = low.first()?;
+        let first = snapshot.low_buckets(WARN_BELOW_FRACTION, now).next()?;
         Some(format!(
             "rate limit low on {}: {}",
             snapshot.host,
-            first.describe()
+            first.describe(now)
         ))
     })
 }
 
 /// Lines for `/cost`.
 pub(crate) fn report_lines(snapshots: &[Snapshot]) -> Vec<String> {
+    report_lines_at(snapshots, SystemTime::now())
+}
+
+fn report_lines_at(snapshots: &[Snapshot], now: SystemTime) -> Vec<String> {
     let mut lines = Vec::new();
     for snapshot in snapshots {
         lines.push(format!("Rate limits ({}):", snapshot.host));
         for bucket in &snapshot.buckets {
-            lines.push(format!("  {}", bucket.describe()));
+            lines.push(format!("  {}", bucket.describe(now)));
         }
     }
-    if let Some(warning) = warning(snapshots) {
+    if let Some(warning) = warning(snapshots, now) {
         lines.push(format!("Warning: {warning}"));
     }
     lines
@@ -254,10 +271,11 @@ mod tests {
         assert_eq!(tokens.remaining, Some(5000.0));
         assert_eq!(tokens.reset.as_deref(), Some("2s"));
         // Only the nearly empty bucket trips the 10% warning.
-        let low = snapshot.low_buckets(WARN_BELOW_FRACTION);
+        let now = snapshot.captured.unwrap();
+        let low: Vec<_> = snapshot.low_buckets(WARN_BELOW_FRACTION, now).collect();
         assert_eq!(low.len(), 1);
         assert_eq!(low[0].name, "tokens");
-        assert!(warning(&[snapshot]).unwrap().contains("tokens"));
+        assert!(warning(&[snapshot], now).unwrap().contains("tokens"));
 
         let anthropic = parse(
             "api.anthropic.com",
@@ -272,7 +290,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(anthropic.buckets[0].name, "input-tokens");
-        assert!(anthropic.low_buckets(WARN_BELOW_FRACTION).is_empty());
+        assert!(
+            anthropic
+                .low_buckets(WARN_BELOW_FRACTION, now)
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -288,6 +311,44 @@ mod tests {
         assert_eq!(snapshot.buckets[0].name, "plan primary");
         assert!(snapshot.buckets[0].remaining_fraction().unwrap() < 0.10);
         assert!(report_lines(&[snapshot])[1].contains("95% used"));
+    }
+
+    #[test]
+    fn expired_rate_limit_readings_do_not_keep_warning() {
+        let snapshot = parse(
+            "gateway",
+            [
+                ("x-ratelimit-limit-requests", "100"),
+                ("x-ratelimit-remaining-requests", "0"),
+                ("x-ratelimit-reset-requests", "3s"),
+                ("x-codex-primary-used-percent", "95"),
+                ("x-codex-primary-reset-after-seconds", "3"),
+                ("anthropic-ratelimit-input-tokens-limit", "1000"),
+                ("anthropic-ratelimit-input-tokens-remaining", "0"),
+                (
+                    "anthropic-ratelimit-input-tokens-reset",
+                    "2000-01-01T00:00:00Z",
+                ),
+            ],
+        )
+        .unwrap();
+        let captured = snapshot.captured.unwrap();
+        let buckets: Vec<_> = snapshot
+            .low_buckets(WARN_BELOW_FRACTION, captured)
+            .collect();
+        assert_eq!(
+            buckets.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            ["plan primary", "requests"]
+        );
+
+        let expired = captured + Duration::from_secs(3);
+        let report = report_lines_at(&[snapshot], expired);
+        assert_eq!(report.len(), 4);
+        assert!(
+            report[1..]
+                .iter()
+                .all(|line| line.contains("last reported before reset"))
+        );
     }
 
     #[test]

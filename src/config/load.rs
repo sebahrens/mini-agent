@@ -536,19 +536,30 @@ pub(crate) fn parse_config_content(path: &Path, content: &str) -> io::Result<Con
 }
 
 pub(crate) fn serialize_config_content(path: &Path, cfg: &Config) -> io::Result<String> {
+    validate_config_for_save(cfg)?;
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("toml") => toml::to_string(cfg).map_err(io::Error::other),
+        _ => serialize_yaml_or_json(path, cfg),
+    }
+}
+
+fn validate_config_for_save(cfg: &Config) -> io::Result<()> {
     cfg.validate_tool_limits().map_err(io::Error::other)?;
     #[cfg(feature = "subagents")]
     cfg.validate_subagent_settings().map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn serialize_yaml_or_json(path: &Path, value: &impl serde::Serialize) -> io::Result<String> {
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some("toml") => toml::to_string(cfg).map_err(io::Error::other),
         // A JSON config stays JSON (mini-agent-nvnkx.347).
-        Some("json") => serde_json::to_string_pretty(cfg)
+        Some("json") => serde_json::to_string_pretty(value)
             .map(|mut text| {
                 text.push('\n');
                 text
             })
             .map_err(io::Error::other),
-        _ => serde_yaml_ng::to_string(cfg).map_err(io::Error::other),
+        _ => serde_yaml_ng::to_string(value).map_err(io::Error::other),
     }
 }
 
@@ -4012,23 +4023,45 @@ pub(super) fn save_config_changes_at(
         return save_toml_config_changes_at(path, before, after);
     }
 
-    let global = if path_entry_exists(path)? {
-        parse_config_content(path, &read_config_content(path)?)?
+    let mut document = if path_entry_exists(path)? {
+        let content = read_config_content(path)?;
+        parse_config_content(path, &content)?;
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&content).map_err(io::Error::other)?
     } else {
-        Config::default()
+        serde_yaml_ng::Value::Mapping(Default::default())
     };
 
     let mut before = before.clone();
     strip_injected_mcp_defaults(&mut before);
     let mut after = after.clone();
     strip_injected_mcp_defaults(&mut after);
-    let mut global_value = serde_json::to_value(global).map_err(io::Error::other)?;
-    let before_value = serde_json::to_value(before).map_err(io::Error::other)?;
-    let after_value = serde_json::to_value(after).map_err(io::Error::other)?;
-    apply_json_delta(&mut global_value, &before_value, &after_value);
+    let before = serde_yaml_ng::to_value(before).map_err(io::Error::other)?;
+    let after = serde_yaml_ng::to_value(after).map_err(io::Error::other)?;
+    if let Some(table) = document.as_mapping_mut() {
+        // The typed delta uses canonical names. Move aliases only for changed
+        // settings so the raw spelling of unrelated settings is preserved.
+        let renames: Vec<_> = table
+            .keys()
+            .filter_map(|spelling| {
+                let key = keys::lookup(spelling.as_str()?)?;
+                let canonical = serde_yaml_ng::Value::String(key.name.to_owned());
+                (spelling != &canonical && before.get(&canonical) != after.get(&canonical))
+                    .then(|| (spelling.clone(), canonical))
+            })
+            .collect();
+        for (from, to) in renames {
+            if let Some(value) = table.remove(&from) {
+                table.insert(to, value);
+            }
+        }
+    }
+    apply_yaml_delta(&mut document, &before, &after);
 
-    let updated: Config = serde_json::from_value(global_value).map_err(io::Error::other)?;
-    save_config_at(path, &updated)
+    let content = serialize_yaml_or_json(path, &document)?;
+    validate_config_for_save(&parse_config_content(path, &content)?)?;
+    atomic_config_write(path, &content)?;
+    tracing::debug!("config saved to {}", path.display());
+    Ok(())
 }
 
 fn save_toml_config_changes_at(path: &Path, before: &Config, after: &Config) -> io::Result<()> {
@@ -4199,39 +4232,42 @@ fn apply_toml_delta(base: &mut toml::Value, before: &toml::Value, after: &toml::
     }
 }
 
-fn apply_json_delta(
-    base: &mut serde_json::Value,
-    before: &serde_json::Value,
-    after: &serde_json::Value,
+fn apply_yaml_delta(
+    base: &mut serde_yaml_ng::Value,
+    before: &serde_yaml_ng::Value,
+    after: &serde_yaml_ng::Value,
 ) {
     if before == after {
         return;
     }
 
-    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+    let (Some(before), Some(after)) = (before.as_mapping(), after.as_mapping()) else {
         *base = after.clone();
         return;
     };
-    if !base.is_object() {
-        *base = serde_json::Value::Object(serde_json::Map::new());
+    if !base.is_mapping() {
+        *base = serde_yaml_ng::Value::Mapping(Default::default());
     }
     let base = base
-        .as_object_mut()
-        .expect("base was initialized as object");
-    let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-    for key in keys {
-        match (before.get(key), after.get(key)) {
-            (Some(_), None) => {
+        .as_mapping_mut()
+        .expect("base was initialized as mapping");
+    for (key, old) in before {
+        match after.get(key) {
+            None => {
                 base.remove(key);
             }
-            (None, Some(value)) => {
-                base.insert(key.clone(), value.clone());
-            }
-            (Some(old), Some(new)) if old != new => {
-                let entry = base.entry(key.clone()).or_insert(serde_json::Value::Null);
-                apply_json_delta(entry, old, new);
+            Some(new) if old != new => {
+                let entry = base
+                    .entry(key.clone())
+                    .or_insert(serde_yaml_ng::Value::Null);
+                apply_yaml_delta(entry, old, new);
             }
             _ => {}
+        }
+    }
+    for (key, value) in after {
+        if !before.contains_key(key) {
+            base.insert(key.clone(), value.clone());
         }
     }
 }
@@ -4246,12 +4282,6 @@ pub(super) fn strip_injected_mcp_defaults(_cfg: &mut Config) {
             _cfg.mcp_servers = None;
         }
     }
-}
-
-fn save_config_at(path: &Path, cfg: &Config) -> io::Result<()> {
-    atomic_config_write(path, &serialize_config_content(path, cfg)?)?;
-    tracing::debug!("config saved to {}", path.display());
-    Ok(())
 }
 
 #[cfg(test)]
@@ -4336,6 +4366,50 @@ mod config_delta_tests {
         assert!(raw["future_date"].is_datetime());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn yaml_and_json_config_deltas_preserve_nested_values_and_omitted_defaults() {
+        let root = crate::tests::OwnedTestDirectory::new("non-toml-config-delta");
+        for (file, original) in [
+            (
+                "config.yaml",
+                "model: global\nauto_update_prompts: false\nretry:\n  max_attempts: 4\n  future_policy: {mode: adaptive}\n",
+            ),
+            (
+                "config.json",
+                r#"{"model":"global","auto_update_prompts":false,"retry":{"max_attempts":4,"future_policy":{"mode":"adaptive"}}}"#,
+            ),
+        ] {
+            let path = root.path().join(file);
+            std::fs::write(&path, original).unwrap();
+            let mut before = parse_config_content(&path, original).unwrap();
+            before.model = Some("project-model".into());
+            let mut after = before.clone();
+            after.retry.max_attempts = 3;
+            after.max_tokens = Some(250);
+
+            save_config_changes_at(&path, &before, &after).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&saved).unwrap();
+            assert_eq!(value["model"].as_str(), Some("global"), "{file}");
+            assert_eq!(value["max_tokens"].as_u64(), Some(250), "{file}");
+            assert_eq!(value["retry"]["max_attempts"].as_u64(), Some(3), "{file}");
+            assert_eq!(
+                value["retry"]["future_policy"]["mode"].as_str(),
+                Some("adaptive"),
+                "{file}"
+            );
+            assert!(value["retry"].get("initial_backoff_ms").is_none(), "{file}");
+            assert_eq!(
+                value["auto_update_prompts"].as_bool(),
+                Some(false),
+                "{file}"
+            );
+            if file == "config.json" {
+                serde_json::from_str::<serde_json::Value>(&saved).unwrap();
+            }
+        }
     }
 
     #[cfg(feature = "mcp")]

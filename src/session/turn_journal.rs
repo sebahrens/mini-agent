@@ -102,6 +102,9 @@ pub(crate) fn append(session: &Session, base_len: usize) {
         return;
     }
     let id = session.id.to_string();
+    // The preceding snapshot's writer discards its journal after publishing.
+    // It must finish before this turn opens or updates its own journal.
+    crate::session::storage::wait_for_journal_base(&id);
     with_states(|states| {
         let result = append_locked(states, session, base_len);
         if let Err(error) = result {

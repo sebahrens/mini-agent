@@ -1,4 +1,5 @@
 use crossterm::style::Color;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::extras::truncate::truncate_cjk;
@@ -26,33 +27,32 @@ pub(crate) fn char_display_width(c: char) -> usize {
     unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
-/// Returns the longest UTF-8 prefix that fits in `max_width` terminal columns.
-/// Unlike `chars().take(...)`, this never lets a double-width glyph cross the
-/// right edge of a terminal row.
+/// Returns the longest prefix of whole graphemes that fits in `max_width`
+/// terminal columns.
 pub(crate) fn display_prefix(s: &str, max_width: usize) -> &str {
     let mut width = 0usize;
     let mut end = 0usize;
-    for (index, ch) in s.char_indices() {
-        let char_width = char_display_width(ch);
-        if width.saturating_add(char_width) > max_width {
+    for (index, grapheme) in s.grapheme_indices(true) {
+        let grapheme_width = display_width(grapheme);
+        if width.saturating_add(grapheme_width) > max_width {
             break;
         }
-        width = width.saturating_add(char_width);
-        end = index + ch.len_utf8();
+        width += grapheme_width;
+        end = index + grapheme.len();
     }
     &s[..end]
 }
 
-/// Longest UTF-8 suffix of `s` that fits in `max_width` terminal columns.
+/// Longest suffix of whole graphemes that fits in `max_width` terminal columns.
 pub(crate) fn display_suffix(s: &str, max_width: usize) -> &str {
     let mut width = 0usize;
     let mut start = s.len();
-    for (index, ch) in s.char_indices().rev() {
-        let char_width = char_display_width(ch);
-        if width.saturating_add(char_width) > max_width {
+    for (index, grapheme) in s.grapheme_indices(true).rev() {
+        let grapheme_width = display_width(grapheme);
+        if width.saturating_add(grapheme_width) > max_width {
             break;
         }
-        width = width.saturating_add(char_width);
+        width += grapheme_width;
         start = index;
     }
     &s[start..]
@@ -60,20 +60,21 @@ pub(crate) fn display_suffix(s: &str, max_width: usize) -> &str {
 
 /// Hard-wrap `s` into rows of at most `width` terminal columns, preserving
 /// every character (no whitespace collapsing), so an exact command or path
-/// can be reviewed row by row. An empty string is one empty row.
+/// can be reviewed row by row. A grapheme wider than the available space
+/// occupies its own row. An empty string is one empty row.
 pub(crate) fn wrap_to_width(s: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut row_width = 0usize;
-    for ch in s.chars() {
-        let char_width = char_display_width(ch);
-        if row_width + char_width > width && !row.is_empty() {
+    for grapheme in s.graphemes(true) {
+        let grapheme_width = display_width(grapheme);
+        if row_width + grapheme_width > width && !row.is_empty() {
             rows.push(std::mem::take(&mut row));
             row_width = 0;
         }
-        row.push(ch);
-        row_width += char_width;
+        row.push_str(grapheme);
+        row_width += grapheme_width;
     }
     rows.push(row);
     rows
@@ -586,6 +587,22 @@ mod tests {
         assert_eq!(display_prefix("ab界cd", 3), "ab");
         assert_eq!(display_prefix("ab界cd", 4), "ab界");
         assert!(display_width(display_prefix("界界", 3)) <= 3);
+    }
+
+    #[test]
+    fn display_clipping_and_wrapping_keep_extended_graphemes_intact() {
+        for grapheme in ["👩‍💻", "👍🏽", "🇨🇭"] {
+            assert_eq!(display_width(grapheme), 2);
+            assert_eq!(display_prefix(&format!("{grapheme}x"), 2), grapheme);
+            assert_eq!(display_suffix(&format!("x{grapheme}"), 2), grapheme);
+            assert_eq!(display_prefix(&format!("{grapheme}x"), 1), "");
+            assert_eq!(display_suffix(&format!("x{grapheme}"), 1), "");
+            assert_eq!(
+                wrap_to_width(&format!("a{grapheme}b"), 3),
+                [format!("a{grapheme}"), "b".into()]
+            );
+            assert_eq!(wrap_to_width(grapheme, 1), [grapheme]);
+        }
     }
 
     #[test]
